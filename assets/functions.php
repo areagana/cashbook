@@ -1799,7 +1799,7 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
 
         $stmt = $server->prepare("SELECT COALESCE(balance, 0) AS balance
                 FROM cashbook_creditor_ledger
-                    WHERE customer_id = ? AND id < (
+                    WHERE creditor_id = ? AND id < (
                         SELECT id FROM cashbook_creditor_ledger WHERE transaction_id = ? LIMIT 1
                     )
                 ORDER BY id DESC LIMIT 1
@@ -2343,7 +2343,7 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
         return $runningBalance;
     }
 
-    function stockIn($item_id, $qty, $trans_id = false)
+    function stockIn($item_id, $qty, $trans_id = false, $withinTransaction = false)
     {
         global $server;
 
@@ -2373,7 +2373,7 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
         =====================================================
         */
 
-        mysqli_begin_transaction($server);
+        if (!$withinTransaction) mysqli_begin_transaction($server);
 
         try {
 
@@ -2517,7 +2517,7 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
             =====================================================
             */
 
-            mysqli_commit($server);
+            if (!$withinTransaction) mysqli_commit($server);
 
             return true;
 
@@ -2529,7 +2529,7 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
             =====================================================
             */
 
-            mysqli_rollback($server);
+            if (!$withinTransaction) mysqli_rollback($server);
 
             error_log(
                 "stockIn() failed: " . $e->getMessage()

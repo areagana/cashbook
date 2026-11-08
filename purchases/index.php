@@ -565,10 +565,11 @@
                             <td class="text-right font-weight-bold"><?=$money($r['total']);?></td>
                             <td class="text-center"><button type="button" class="btn btn-sm btn-outline-primary view-item-purchases" data-item-id="<?=(int)$r['item_id'];?>" data-item-name="<?=htmlspecialchars($r['name'], ENT_QUOTES);?>"><i class="fa fa-eye"></i> View</button>
                                 <?php if(hasRole(['owner','partner','superadministrator'])):?>
-                                    <span class="hover-display text-sms">
-                                        <!-- Existing edit/delete controls intentionally remain disabled,
-                                             as in the original page. -->
-                                    </span>
+                                    <button type="button" class="btn btn-sm btn-outline-info btn-click"
+                                            data-title="Edit purchase" data-section="purchase"
+                                            data-id="<?=(int)$r['id'];?>" title="Edit this purchase">
+                                        <i class="fa fa-pencil"></i> Edit
+                                    </button>
                                 <?php else:?>
                                     <span class="text-muted">—</span>
                                 <?php endif;?>
@@ -729,11 +730,16 @@
                 success:function(res){
                     $('.side-modal-content').html(res);
                 },
-                error:function(){
-                    $('.side-modal-content').html(
-                        "<div class='text-center text-danger p-4'>" +
-                        "Error Loading data!!" +
-                        "</div>"
+                error:function(xhr, status, error){
+                    var response = (xhr.responseText || '').trim();
+                    var readable = response.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+                    if (readable.length > 1000) readable = readable.slice(0, 1000) + '...';
+                    var message = 'Unable to load purchase form (HTTP ' + xhr.status + ').';
+                    if (readable) message += '\n' + readable;
+                    else if (error) message += '\n' + error;
+                    console.error('Purchase form loading failed', {status: xhr.status, response: response});
+                    $('.side-modal-content').empty().append(
+                        $('<div>').addClass('alert alert-danger m-3').css('white-space','pre-wrap').text(message)
                     );
                 }
             });
@@ -743,7 +749,8 @@
     /* ================================================================
        SAVE PURCHASE
        ================================================================ */
-    $(document).on('click','.savePurchase',function(){
+    $(document).on('submit','#newPurchaseForm',function(event){
+        event.preventDefault();
         submitSingleForm("newPurchaseForm", "../books/save/index.php");
     });
 
@@ -763,7 +770,7 @@
         }
 
         form.dataset.submitting = '1';
-        xdialog.startSpin();
+        if (typeof xdialog !== 'undefined' && xdialog.startSpin) xdialog.startSpin();
 
         const formData = new FormData(form);
 
@@ -771,14 +778,23 @@
             method:'POST',
             body:formData
         })
-        .then(function(res){
-            return res.text();
-        })
-        .then(function(){
+        .then(async function(res){
+            const responseText = (await res.text()).trim();
+            if (!res.ok) throw new Error('Server error ' + res.status + ': ' + responseText);
+            // The purchase save endpoint must explicitly confirm success.
+            // Never reload on an HTML error page or an unrecognized response.
+            let payload;
+            try { payload = JSON.parse(responseText); } catch (_) {
+                throw new Error('The purchase endpoint did not return a JSON success response. Please check the save handler.');
+            }
+            if (payload.success !== true && payload.status !== 'success') {
+                throw new Error(payload.message || payload.error || 'Purchase was not saved.');
+            }
             window.location.reload();
         })
         .catch(function(err){
             console.error('AJAX error:',err);
+            alert(err.message || 'Unable to save purchase.');
             form.dataset.submitting = '0';
 
             if(typeof xdialog !== 'undefined' && xdialog.stopSpin)

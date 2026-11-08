@@ -2,6 +2,9 @@
     // session_start();
     error_reporting(E_ALL);
     require_once(__dir__.'/../../assets/functions.php');
+    // Financial Health Phase 5B: transactions are reviewed by financial_health.
+    // Do not auto-post journals here until source mappings and edit/delete reversals are verified.
+
     require_once(__DIR__ . '/../../assets/fpdf/fpdf.php');
     require_once(__DIR__ . '/../../assets/vendor/autoload.php');
 
@@ -244,16 +247,32 @@
                     'member'=>'roles.manage', 'member-edit'=>'roles.manage',
                     'item'=>'items.view', 'item-edit'=>'items.view',
                     'paymode'=>'paymodes.view', 'paymode-edit'=>'paymodes.view',
-                    'invoice'=>'invoices.view', 'purchase'=>'purchases.view',
+                    'invoice'=>'invoices.view', 'purchase'=>'transactions.create',
                     'route'=>'routes.view', 'route-edit'=>'routes.view',
                     'route_manager'=>'route_managers.view', 'route-manager-edit'=>'route_managers.view'
                 ];
                 $section = (string)request('section');
                 if (!isset($formPermission[$section])) { http_response_code(403); exit('Unknown form.'); }
-                khRequirePermission($formPermission[$section], $bookId);
+                if ($section === 'purchase') {
+                    $purchaseIdForAccess = (int)request('item_id', 0);
+                    $allowed = $purchaseIdForAccess > 0
+                        ? (khCan('purchases.edit', $bookId) || khCan('transactions.edit', $bookId))
+                        : (khCan('purchases.create', $bookId) || khCan('transactions.create', $bookId));
+                    if (!$allowed) { http_response_code(403); exit('Purchase access denied: transaction permission required for this book.'); }
+                } else {
+                    khRequirePermission($formPermission[$section], $bookId);
+                }
             }
             if ($action === 'SaveForm') {
                 $form = (string)request('form');
+                if ($form === 'newPurchaseSave') {
+                    $purchaseBookId = (int)request('book_id');
+                    $editingPurchase = (int)request('purchase_id') > 0;
+                    $purchaseAllowed = $editingPurchase
+                        ? (khCan('purchases.edit', $purchaseBookId) || khCan('transactions.edit', $purchaseBookId))
+                        : (khCan('purchases.create', $purchaseBookId) || khCan('transactions.create', $purchaseBookId));
+                    if (!$purchaseAllowed) { http_response_code(403); exit('Purchase save denied for this book.'); }
+                }
                 $newForms = ['newCashinSave','newCashoutSave'];
                 $editForms = ['editCashinSave','editCashoutSave'];
                 if (in_array($form,$newForms,true)) {
@@ -1310,10 +1329,33 @@
                                     <?php
                                 break;
                             case 'purchase':
+                                    $purchaseId = (int)request('item_id', 0);
+                                    $purchaseEdit = null;
+                                    if ($purchaseId > 0) {
+                                        if (!khCan('purchases.edit', (int)$bkid) && !khCan('transactions.edit', (int)$bkid)) {
+                                            http_response_code(403);
+                                            exit('You need transaction edit permission for this book.');
+                                        }
+                                        $purchaseResult = prepared_statements(
+                                            "SELECT p.*,t.type AS transaction_type,t.details,t.paymode_id,t.created_at AS transaction_date,t.category_id,t.id AS transaction_id
+                                             FROM cashbook_purchases p JOIN cashbook_transactions t ON t.id=p.transaction_id AND t.book_id=p.book_id
+                                             WHERE p.id=? AND p.book_id=? LIMIT 1", 'ii', [$purchaseId,(int)$bkid]
+                                        );
+                                        $purchaseEdit = $purchaseResult->fetch_assoc();
+                                        if ($purchaseEdit) {
+                                            // Legacy purchases may have a blank purchase type while the transaction has the authoritative type.
+                                            $purchaseEdit['type'] = trim((string)($purchaseEdit['type'] ?? '')) ?: trim((string)($purchaseEdit['transaction_type'] ?? ''));
+                                        }
+                                        if (!$purchaseEdit) { http_response_code(404); exit('Purchase not found in this book.'); }
+                                    }
+                                    $purchaseValue = static function($key,$default='') use ($purchaseEdit) {
+                                        return htmlspecialchars((string)($purchaseEdit[$key] ?? $default),ENT_QUOTES,'UTF-8');
+                                    };
                                     ?>
                                         <form id='newPurchaseForm' method="post">
                                                 <input type="hidden" name="book_id" value="<?=$bkid;?>">
                                                 <input type="hidden" name="form" value='newPurchaseSave'>
+                                                <input type="hidden" name="purchase_id" value="<?=$purchaseId;?>">
                                                 <input type="hidden" name="action" value='SaveForm'>
                                                 <div class="row mx-1">
                                                     <div class="col-md-3 p-2">
@@ -1322,8 +1364,8 @@
                                                     <div class="col p-2">
                                                         <select name="purchase_type"  id ='purchase_type' class="form-control" required>
                                                             <option value="" disabled selected>Select</option>
-                                                            <option value="cash_purchase">Cash Purchase</option>
-                                                            <option value="credit_purchase">Credit Purchase</option>
+                                                            <option value="cash_purchase" <?=($purchaseEdit && $purchaseEdit['type']==='cash_purchase')?'selected':'';?>>Cash Purchase</option>
+                                                            <option value="credit_purchase" <?=($purchaseEdit && $purchaseEdit['type']==='credit_purchase')?'selected':'';?>>Credit Purchase</option>
                                                         </select>
                                                     </div>
                                                 </div>
@@ -1339,7 +1381,7 @@
                                                     <select name="item_id" id="item_id" class="form-control search-select">
                                                         <option value="" selected disabled>Select</option>
                                                         <?php while($rw = $res->fetch_assoc()):?>
-                                                            <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
+                                                            <option value="<?=$rw['id'];?>" <?=($purchaseEdit && (int)$purchaseEdit['item_id']===(int)$rw['id'])?'selected':'';?>><?=$rw['name'];?></option>
                                                         <?php endwhile;?>
                                                     </select>
                                                 </div>
@@ -1349,7 +1391,7 @@
                                                     <label for="purchase_quantity">QUANTITY:</label>
                                                 </div>
                                                 <div class="col p-2">
-                                                    <input type="text" name="quantity" id="purchase_quantity" class="form-control" autocomplete='off' placeholder='Qty'>
+                                                    <input type="text" name="quantity" value="<?=$purchaseValue('quantity');?>" id="purchase_quantity" class="form-control" autocomplete='off' placeholder='Qty'>
                                                 </div>
                                             </div>
                                             <div class="row mx-1">
@@ -1357,7 +1399,7 @@
                                                     <label for="purchase_rate">RATE:</label>
                                                 </div>
                                                 <div class="col p-2">
-                                                    <input type="text" name="rate" id="purchase_rate" class="form-control" autocomplete='off' placeholder='Rate'>
+                                                    <input type="text" name="rate" value="<?=$purchaseValue('unit_price');?>" id="purchase_rate" class="form-control" autocomplete='off' placeholder='Rate'>
                                                 </div>
                                             </div>
                                             <div class="row mx-1">
@@ -1365,7 +1407,7 @@
                                                     <label for="purchase_amount">AMOUNT:</label>
                                                 </div>
                                                 <div class="col p-2">
-                                                    <input type="text" name="amount" id="purchase_amount" class="form-control" placeholder='Amount..' required>
+                                                    <input type="text" name="amount" value="<?=$purchaseValue('total');?>" id="purchase_amount" class="form-control" placeholder='Amount..' required>
                                                 </div>
                                             </div>
                                             <div class="p-2">
@@ -1382,7 +1424,7 @@
                                                             <select name="creditor_id" id="creditor_id" class="form-control">
                                                                 <option hidden>Select</option>
                                                                 <?php while($rw = $res->fetch_assoc()):?>
-                                                                    <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
+                                                                    <option value="<?=$rw['id'];?>" <?=($purchaseEdit && (int)$purchaseEdit['creditor_id']===(int)$rw['id'])?'selected':'';?>><?=$rw['name'];?></option>
                                                                 <?php endwhile;?>
                                                             </select>
                                                         </div>
@@ -1400,7 +1442,7 @@
                                                         <select name="paymode_id" id="paymode_id" class="form-control search-select">
                                                             <option value="" selected disabled>Select</option>
                                                             <?php while($rw = $res->fetch_assoc()):?>
-                                                                <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
+                                                                <option value="<?=$rw['id'];?>" <?=($purchaseEdit && (int)$purchaseEdit['paymode_id']===(int)$rw['id'])?'selected':'';?>><?=$rw['name'];?></option>
                                                             <?php endwhile;?>
                                                         </select>
                                                     </div>
@@ -1410,7 +1452,7 @@
                                                         <label for="details">DETAILS:</label>
                                                     </div>
                                                     <div class="col p-2">
-                                                        <input type="text" name="details" id="details" class="form-control" placeholder='Details'>
+                                                        <input type="text" name="details" value="<?=$purchaseValue('details');?>" id="details" class="form-control" placeholder='Details'>
                                                     </div>
                                                 </div>
                                                 <div class="row mx-1">
@@ -1418,12 +1460,12 @@
                                                         <label for="created_at">DATE:</label>
                                                     </div>
                                                     <div class="col p-2">
-                                                        <input type="datetime" name="created_at" id="created_at" value="<?=date('Y-m-d');?>" class="form-control" required>
+                                                        <input type="datetime" name="created_at" id="created_at" value="<?=$purchaseEdit ? htmlspecialchars((string)$purchaseEdit['transaction_date'],ENT_QUOTES,'UTF-8') : date('Y-m-d');?>" class="form-control" required>
                                                     </div>
                                                 </div>
                                                 <div class="roww mx-1">
                                                     <div class="col p-2">
-                                                        <button type='submit' class="btn btn-flat btn-primary right savePurchase">Save</button>
+                                                        <button type='submit' class="btn btn-flat btn-primary right savePurchase"><?=$purchaseId ? 'Update Purchase' : 'Save';?></button>
                                                     </div>
                                                 </div>
                                             </div>
@@ -1858,6 +1900,11 @@
                                     if($res === false) throw new Exception('Failed to update creditor ledger');
                                 }
 
+                                // Phase 5B: build a linked, balanced DRAFT inside the
+                                // existing cash-in transaction; failure rolls back both.
+                                require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
+                                khFhDraftNewCashin($book_id, $trans_id, $user_id);
+
                                 mysqli_commit($server);
                                 $_SESSION['success'] = 'Transaction saved successfully';
                             }catch(Throwable $e){
@@ -1950,6 +1997,11 @@
                                     $updateStage = 'load original transaction';
                                     // 3. Lock the original transaction and preserve its original time of day.
                                     $old = $one('SELECT * FROM cashbook_transactions WHERE id=? FOR UPDATE', 'i', [$transactionId]);
+                                    // Phase 5E: retire old draft before applying edited cashbook values.
+                                    require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
+                                    if (!$old) throw new RuntimeException('Transaction to edit was not found');
+                                    khFhRetireDraftForSource((int)$old['book_id'], $transactionId, $userId, 'edit');
+
                                     if (!$old) {
                                         throw new RuntimeException('Transaction could not be found.');
                                     }
@@ -2191,6 +2243,8 @@
                                         }
                                     }
 
+                                    $updateStage = 'refresh accounting draft';
+                                    khFhRefreshDraftAfterEdit((int)$old['book_id'], $transactionId, $userId);
                                     $updateStage = 'commit transaction';
                                     mysqli_commit($server);
                                     $transactionStarted = false;
@@ -2206,52 +2260,65 @@
                                 break;
 
                         case 'newCashoutSave':
-                                $book_id = request('book_id');
-                                $details = request('cashout_details');
-                                $category_id = request('category_id');
-                                $amount = request('outamount');
-                                $payment_mode = request('paymode_id');
-                                $date = request('created_at');
-                                $user_id = auth()->id;
-                                $customer_id = request('customer_id');
-                                $type = request('expense_type');
-                                $creditor_id = request('creditor_id') ?? "";
+                            // Phase 5D: cashbook rows, dependent ledgers and journal draft
+                            // are one atomic operation. Unknown types remain unjournaled.
+                            try {
+                                    $book_id = (int) request('book_id');
+                                    $details = (string) request('cashout_details');
+                                    $category_id = (int) request('category_id');
+                                    $amount = (float) request('outamount');
+                                    $payment_mode = (int) request('paymode_id');
+                                    $date = (string) request('created_at');
+                                    $user_id = (int) auth()->id;
+                                    $customer_id = (int) request('customer_id');
+                                    $type = (string) request('expense_type');
+                                    $creditor_id = (int) request('creditor_id');
+                                    $item_id = (int) (request('item_id') ?: 0);
+                                    $qty = (float) (request('quantity') ?: 0);
+                                    $purchase_rate = (float) (request('purchase_rate') ?: 0);
 
-                                // get items for purchase if available
-                                $item_id = isset($_POST['item_id']) ? request('item_id') : "";
-                                $qty = isset($_POST['quantity']) ? request('quantity') : "";
-                                $purchase_rate = isset($_POST['purchase_rate']) ? request('purchase_rate') : "";
-                                $suplier_id = isset($_POST['suplier_id']) ? request('suplier_id') : "";
+                                if ($book_id <= 0 || $amount <= 0 || !is_finite($amount) || $category_id <= 0) {
+                                    throw new RuntimeException('Invalid book, category or cash-out amount.');
+                                }
+                                if ($type === 'purchase' && ($item_id <= 0 || $qty <= 0 || $purchase_rate <= 0)) {
+                                    throw new RuntimeException('Stock purchases require an item, quantity and unit cost.');
+                                }
+                                if ($type === 'borrowing' && $customer_id <= 0) {
+                                    throw new RuntimeException('Customer borrowing requires a customer.');
+                                }
+                                if ($type === 'creditorPayment' && $creditor_id <= 0) {
+                                    throw new RuntimeException('Creditor payment requires a creditor.');
+                                }
+                                mysqli_begin_transaction($server);
+                                $sql = "INSERT INTO cashbook_transactions SET item_id = NULLIF(?,0), quantity = ?, rate=?, debit_amount = ?,book_id = ?, details = ?,category_id=?,paymode_id = NULLIF(?,0),created_at = ?,user_id=?,type=?,customer_id=NULLIF(?,0),creditor_id=NULLIF(?,0)";
+                                $trans_id = (int) prepared_statements($sql,'idddisiisisii',[$item_id,$qty,$purchase_rate,$amount,$book_id,$details,$category_id,$payment_mode,$date,$user_id,$type,$customer_id,$creditor_id]);
+                                if ($trans_id <= 0) throw new RuntimeException('Cash-out transaction insert failed.');
 
-                                // save the content
-                                $sql = "INSERT INTO cashbook_transactions SET item_id = ?, quantity = ?, rate=?, debit_amount = ?,book_id = ?, details = ?,category_id=?,paymode_id = ?,created_at = ?,user_id=?,type=?,customer_id=?,creditor_id = ?";
-                                $res = prepared_statements($sql,'iiiiisiisisii',[$item_id,$qty,$purchase_rate,$amount,$book_id,$details,$category_id,$payment_mode,$date,$user_id,$type,$customer_id,$creditor_id]);
-                                $trans_id = $server->insert_id;
-
-                                 // check if the transaction is a purchase and save to purchases table
-                                if($type == 'purchase' && !empty($item_id) && !empty($qty) && !empty($purchase_rate))
-                                {
+                                if ($type === 'purchase') {
                                     $stmt = "INSERT INTO cashbook_purchases SET transaction_id = ?, item_id = ?, quantity = ?, unit_price = ?, total = ?, book_id = ?, created_at = ?, user_id = ?";
-                                    prepared_statements($stmt,'iiiidisi',[$trans_id,$item_id,$qty,$purchase_rate,$amount,$book_id,$date,$user_id]);
+                                    prepared_statements($stmt,'iidddisi',[$trans_id,$item_id,$qty,$purchase_rate,$amount,$book_id,$date,$user_id]);
                                 }
-
-                                // if its a customer borrowing, put the record on their page as a debit
-                                if($type == 'borrowing' && !empty($customer_id))
-                                {
-                                    // update customer ledger
-                                    customerLedgerUpdate($customer_id,0,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type);
+                                if ($type === 'borrowing') {
+                                    if (customerLedgerUpdate($customer_id,0,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type) === false) {
+                                        throw new RuntimeException('Customer ledger update failed.');
+                                    }
                                 }
-                                
-                                if($type == 'creditorPayment' && !empty($creditor_id))
-                                {
-                                    // update customer ledger
-                                    CreditorLedgerUpdate($creditor_id,0,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type);
+                                if ($type === 'creditorPayment') {
+                                    if (CreditorLedgerUpdate($creditor_id,0,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type) === false) {
+                                        throw new RuntimeException('Creditor ledger update failed.');
+                                    }
                                 }
-
-                                $stmt = "INSERT INTO  cashbook_cashouts SET item_id = ?, type=?,quantity=?,rate=?,amount = ?, category_id = ?, details = ?,book_id = ?,transaction_id = ?,paymode_id = ?,created_at = ?,user_id=?";
-                                prepared_statements($stmt,'isiiiisiiisi',[$item_id,$type,$qty,$purchase_rate,$amount,$category_id,$details,$book_id,$trans_id,$payment_mode,$date,$user_id]);
+                                $stmt = "INSERT INTO cashbook_cashouts SET item_id = NULLIF(?,0), type=?,quantity=?,rate=?,amount = ?, category_id = ?, details = ?,book_id = ?,transaction_id = ?,paymode_id = ?,created_at = ?,user_id=?";
+                                prepared_statements($stmt,'isdddisiiisi',[$item_id,$type,$qty,$purchase_rate,$amount,$category_id,$details,$book_id,$trans_id,$payment_mode,$date,$user_id]);
+                                require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
+                                khFhDraftNewCashout($book_id,$trans_id,$user_id);
+                                mysqli_commit($server);
                                 $_SESSION['success'] = 'Transaction Saved';
-
+                            } catch (Throwable $exception) {
+                                mysqli_rollback($server);
+                                error_log('newCashoutSave: '.$exception->getMessage());
+                                $_SESSION['error'] = $exception->getMessage();
+                            }
                             break;
 
                         case 'editCashoutSave':
@@ -2294,6 +2361,12 @@
 
                             mysqli_begin_transaction($server);
                             $cashoutTransactionStarted = true;
+                            require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
+                            $fhOriginal = prepared_statements('SELECT book_id FROM cashbook_transactions WHERE id=? FOR UPDATE','i',[$transid])->fetch_assoc();
+                            if (!$fhOriginal) throw new RuntimeException('Cash-out transaction not found');
+                            $fhBookId = (int)$fhOriginal['book_id'];
+                            khFhRetireDraftForSource($fhBookId, $transid, (int)$user_id, 'edit');
+
 
                             $transaction = transactionFind($transid);
 
@@ -2806,6 +2879,7 @@
                                 ]
                             );
 
+                            khFhRefreshDraftAfterEdit($fhBookId, $transid, (int)$user_id);
                             mysqli_commit($server);
                             $cashoutTransactionStarted = false;
                             $_SESSION['success'] = 'Cash out transaction updated successfully.';
@@ -3224,50 +3298,180 @@
 
                             break;
                         case 'newPurchaseSave':
-                                $item_id = request('item_id');
-                                $type = request('purchase_type');
-                                $qty = request('quantity');
-                                $rate = request('rate');
-                                $amount = request('amount');
-                                $creditor_id = request('creditor_id') ?? "";
-                                $mode = request('pay_mode');
-                                $details = request('details');
-                                $date = request('created_at');
-                                $book_id = request('book_id');
-                                $category_id = request('category_id') ?? "";
-                                $credit = $amount;
-                                $debit = 0;
-
-                                // enter purchase transaction
-                                $sql = "INSERT INTO cashbook_transactions SET item_id = ?, quantity = ?, rate=?, debit_amount = ?,book_id = ?, details = ?,category_id=?,paymode_id = ?,created_at = ?,user_id=?,type=?,customer_id=?";
-                                $res = prepared_statements($sql,'iiiiisiisisi',[$item_id,$qty,$rate,$amount,$book_id,$details,$category_id,$mode,$date,$user_id,$type,$customer_id]);
-                                $trans_id = $server->insert_id;
-
-                                if($type == 'cash_purchase')
-                                {
-                                    $credit = $debit = $amount;
-
-                                    // affect cash flow statement
-                                    $stmt = "INSERT INTO  cashbook_cashouts SET item_id = ?, type=?,quantity=?,rate=?,amount = ?, category_id = ?, details = ?,book_id = ?,transaction_id = ?,paymode_id = ?,created_at = ?,user_id=?";
-                                    prepared_statements($stmt,'isiiiisiiisi',[$item_id,$type,$qty,$rate,$amount,$category_id,$details,$book_id,$trans_id,$mode,$date,$user_id]);
-                                    
-                                }elseif($type =='credit_purchase')
-                                { 
-                                    $credit = $amount;
-                                    $debit = 0;
-                                    // does not affect cashflow statement // affects creditor statement
-                                    CreditorLedgerUpdate($creditor_id,$credit,$debit,$category_id,$details,$book_id,$mode,$trans_id,$date,$user_id,$item_id,$qty,$type);
+                            // Purchase creation and editing are maintained here for easier debugging.
+                            /** KashHub purchase create/edit. Included from books/save/index.php inside SaveForm. */
+                            header('Content-Type: application/json; charset=utf-8');
+                            $transactionStarted = false;
+                            try {
+                                $bookId = (int)request('book_id');
+                                $purchaseId = (int)request('purchase_id', 0);
+                                $itemId = (int)request('item_id');
+                                $type = (string)request('purchase_type');
+                                $qty = (float)request('quantity');
+                                $rate = (float)request('rate');
+                                $amount = (float)request('amount');
+                                $creditorId = (int)request('creditor_id', 0);
+                                $paymodeId = (int)request('paymode_id', 0);
+                                $details = (string)request('details', '');
+                                $rawDate = (string)request('created_at');
+                                $dateTime = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s', $rawDate)
+                                    ?: DateTimeImmutable::createFromFormat('!Y-m-d H:i', $rawDate)
+                                    ?: DateTimeImmutable::createFromFormat('!Y-m-d', $rawDate);
+                                if (!$dateTime) throw new DomainException('Enter a valid purchase date.');
+                                $date = $dateTime->format('Y-m-d H:i:s');
+                                if ($bookId <= 0 || $itemId <= 0 || $qty <= 0 || $rate < 0 || $amount <= 0 ||
+                                    !in_array($type, ['cash_purchase', 'credit_purchase'], true)) {
+                                    throw new DomainException('Invalid purchase details.');
                                 }
-                                
-                                // affect stock
-                                stockIn($item_id, $qty, $trans_id);
-                                
-                                // save purchase
-                                $stmt = "INSERT INTO cashbook_purchases SET transaction_id = ?, item_id = ?, quantity = ?, unit_price = ?, total = ?, book_id = ?, created_at = ?, user_id = ?,creditor_id = ?,type = ?";
-                                prepared_statements($stmt,'iiiidisiis',[$trans_id,$item_id,$qty,$rate,$amount,$book_id,$date,$user_id,$creditor_id,$type]);
+                                if ($type === 'credit_purchase' && $creditorId <= 0) throw new DomainException('Select a creditor.');
+                                foreach ([['cashbook_items', $itemId], ['cashbook_creditors', $type === 'credit_purchase' ? $creditorId : 0],
+                                          ['cashbook_paymodes', $paymodeId]] as [$table, $id]) {
+                                    if (!$id) continue;
+                                    $result = prepared_statements("SELECT id FROM $table WHERE id=? AND book_id=? LIMIT 1", 'ii', [$id, $bookId]);
+                                    if (!$result->num_rows) throw new DomainException('A selected record does not belong to this book.');
+                                }
+                                mysqli_begin_transaction($server);
+                                $transactionStarted = true;
+                                if ($purchaseId > 0) {
+                                    $res = prepared_statements(
+                                        'SELECT p.*,t.id AS trans_id,t.type AS transaction_type FROM cashbook_purchases p JOIN cashbook_transactions t ON t.id=p.transaction_id AND t.book_id=p.book_id WHERE p.id=? AND p.book_id=? FOR UPDATE',
+                                        'ii', [$purchaseId, $bookId]
+                                    );
+                                    $old = $res->fetch_assoc();
+                                    if (!$old) throw new DomainException('Purchase not found in this book.');
+                                    $transId = (int)$old['trans_id'];
+                                    // Compare the submitted values against the actual stored purchase.
+                                    // Older purchase rows can have an empty `type`; the transaction type is authoritative.
+                                    $storedPurchaseType = trim((string)($old['type'] ?? ''));
+                                    $storedTransactionType = trim((string)($old['transaction_type'] ?? ''));
+                                    if ($storedPurchaseType === '') $storedPurchaseType = $storedTransactionType;
+                                    if ($storedPurchaseType !== $storedTransactionType && $storedTransactionType !== '') {
+                                        throw new DomainException('Purchase type and transaction type disagree in stored records. Reconcile this purchase before editing.');
+                                    }
+                                    if ($itemId !== (int)$old['item_id']) {
+                                        throw new DomainException('The submitted item differs from the stored purchase item. Reload the edit form and select the original item.');
+                                    }
+                                    if ($type !== $storedPurchaseType) {
+                                        throw new DomainException('The submitted purchase type differs from the stored purchase type. Reload the edit form and retain the original purchase type.');
+                                    }
+                                    // Retire the linked draft within this same transaction.
+                                    // Posted journals are protected by the revision service.
+                                    require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
+                                    khFhRetireDraftForSource($bookId, $transId, (int)$user_id, 'edit');
+                                    $oldCreditor = (int)$old['creditor_id'];
+                                    $delta = $qty - (float)$old['quantity'];
+                                    trackTransactionEdits($transId, 'purchase_edit');
+                                    prepared_statements(
+                                        'UPDATE cashbook_transactions SET quantity=?,rate=?,debit_amount=?,details=?,paymode_id=NULLIF(?,0),created_at=? WHERE id=? AND book_id=?',
+                                        'dddsisii', [$qty, $rate, $amount, $details, $paymodeId, $date, $transId, $bookId]
+                                    );
+                                    prepared_statements(
+                                        'UPDATE cashbook_purchases SET quantity=?,unit_price=?,total=?,created_at=?,creditor_id=? WHERE id=? AND book_id=?',
+                                        'dddsiii', [$qty, $rate, $amount, $date, $creditorId, $purchaseId, $bookId]
+                                    );
+                                    if ($type === 'cash_purchase') {
+                                        // Preserve the original cash movement row and its reference.
+                                        $cashout = prepared_statements(
+                                            'SELECT id FROM cashbook_cashouts WHERE transaction_id=? AND book_id=? FOR UPDATE',
+                                            'ii', [$transId, $bookId]
+                                        );
+                                        if ($cashout->num_rows !== 1) {
+                                            throw new DomainException('Cash purchase movement needs reconciliation before editing.');
+                                        }
+                                        prepared_statements(
+                                            'UPDATE cashbook_cashouts SET quantity=?,rate=?,amount=?,details=?,paymode_id=NULLIF(?,0),created_at=? WHERE transaction_id=? AND book_id=?',
+                                            'dddsisii', [$qty, $rate, $amount, $details, $paymodeId, $date, $transId, $bookId]
+                                        );
+                                    } else {
+                                    $ledger = prepared_statements('SELECT id FROM cashbook_creditor_ledger WHERE transaction_id=? AND book_id=? FOR UPDATE', 'ii', [$transId, $bookId]);
+                                    if ($ledger->num_rows !== 1) throw new DomainException('Credit purchase ledger needs reconciliation before editing.');
+                                    prepared_statements(
+                                        'UPDATE cashbook_creditor_ledger SET creditor_id=?,credit_amount=?,debit_amount=0,details=?,paymode_id=NULLIF(?,0),created_at=?,item_id=?,quantity=? WHERE transaction_id=? AND book_id=?',
+                                        'idsisidii', [$creditorId, $amount, $details, $paymodeId, $date, $itemId, $qty, $transId, $bookId]
+                                    );
+                                    }
+                                    // Quantity-only stock changes require an identifiable source stock row.
+                                    // Price-only edits do not alter physical stock, so do not require a
+                                    // historical stock-in row merely to update purchase/creditor amounts.
+                                    if (abs($delta) > 0.000001) {
+                                        $stock = prepared_statements(
+                                            "SELECT id,quantity_in FROM cashbook_stocks WHERE reference=? AND book_id=? AND item_id=? AND transaction_type='stock_in' FOR UPDATE",
+                                            'sii', [(string)$transId, $bookId, $itemId]
+                                        );
+                                        if (!$stock || $stock->num_rows !== 1) {
+                                            throw new DomainException('Cannot change purchase quantity: stock-in reference is missing or ambiguous. Reconcile stock records first.');
+                                        }
+                                        $stockRow = $stock->fetch_assoc();
+                                        if (abs((float)$stockRow['quantity_in'] - (float)$old['quantity']) > 0.00001) {
+                                            throw new DomainException('Cannot change purchase quantity: stock quantity differs from purchase history.');
+                                        }
+                                        prepared_statements(
+                                            'UPDATE cashbook_stocks SET quantity_in=? WHERE id=? AND book_id=?',
+                                            'dii', [$qty, (int)$stockRow['id'], $bookId]
+                                        );
+                                        prepared_statements(
+                                            'UPDATE cashbook_stocks SET balance=balance+? WHERE item_id=? AND book_id=? AND id>=?',
+                                            'diii', [$delta, $itemId, $bookId, (int)$stockRow['id']]
+                                        );
+                                        $balance = getItemStockBalance($itemId);
+                                        updateStockItemBalance($itemId, $balance);
+                                    }
+                                    if ($type === 'credit_purchase') {
+                                    // Rebuild creditor running balances in ledger order, including the old creditor if reassigned.
+                                    foreach (array_unique([$oldCreditor, $creditorId]) as $cid) {
+                                        if ($cid <= 0) continue;
+                                        $rows = prepared_statements('SELECT id,credit_amount,debit_amount FROM cashbook_creditor_ledger WHERE creditor_id=? AND book_id=? ORDER BY id ASC FOR UPDATE', 'ii', [$cid, $bookId]);
+                                        $running = 0.0;
+                                        while ($row = $rows->fetch_assoc()) {
+                                            $running += (float)$row['credit_amount'] - (float)$row['debit_amount'];
+                                            prepared_statements('UPDATE cashbook_creditor_ledger SET balance=? WHERE id=? AND book_id=?', 'dii', [$running, (int)$row['id'], $bookId]);
+                                        }
+                                        saveCreditorBalance($cid, $running, $date);
+                                    }
+                                    }
+                                    // Refresh only after purchase, cash movement and stock are consistent.
+                                    // This also enforces source-link uniqueness and balanced draft lines.
+                                    if ($type === 'cash_purchase') {
+                                        require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
+                                        khFhRefreshDraftAfterEdit($bookId, $transId, (int)$user_id);
+                                    }
+                                } else {
+                                    $transId = (int)prepared_statements(
+                                        'INSERT INTO cashbook_transactions (item_id,quantity,rate,debit_amount,book_id,details,paymode_id,created_at,user_id,type) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                        'idddisisis', [$itemId, $qty, $rate, $amount, $bookId, $details, $paymodeId, $date, $user_id, $type]
+                                    );
+                                    if ($transId <= 0) throw new RuntimeException('Could not create purchase transaction.');
+                                    if ($type === 'cash_purchase') {
+                                        prepared_statements(
+                                            'INSERT INTO cashbook_cashouts (item_id,type,quantity,rate,amount,details,book_id,transaction_id,paymode_id,created_at,user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                                            'isdddsiiisi', [$itemId, $type, $qty, $rate, $amount, $details, $bookId, $transId, $paymodeId, $date, $user_id]
+                                        );
+                                    } else {
+                                        if (!creditorLedgerUpdate($creditorId, $amount, 0, 0, $details, $bookId, $paymodeId, $transId, $date, $user_id, $itemId, $qty, $type)) {
+                                            throw new RuntimeException('Could not update creditor ledger.');
+                                        }
+                                    }
+                                    if (!stockIn($itemId, $qty, $transId, true)) throw new RuntimeException('Could not save stock-in.');
+                                    prepared_statements(
+                                        'INSERT INTO cashbook_purchases (transaction_id,item_id,quantity,unit_price,total,book_id,created_at,user_id,creditor_id,type) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                        'iidddisiis', [$transId, $itemId, $qty, $rate, $amount, $bookId, $date, $user_id, $type === 'credit_purchase' ? $creditorId : 0, $type]
+                                    );
+                                    if ($type === 'cash_purchase') {
+                                        require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
+                                        khFhDraftNewCashout($bookId, $transId, (int)$user_id);
+                                    }
+                                }
+                                mysqli_commit($server);
+                                $transactionStarted = false;
+                                echo json_encode(['success' => true, 'message' => $purchaseId ? 'Purchase updated.' : 'Purchase saved.']);
+                            } catch (Throwable $exception) {
+                                if ($transactionStarted) mysqli_rollback($server);
+                                error_log('Purchase save: '.$exception->getMessage());
+                                http_response_code(422);
+                                echo json_encode(['success' => false, 'message' => $exception->getMessage()]);
+                            }
+                            exit;
 
-                                $_SESSION['success'] = "Data saved";
-                            break;
                     }
                     break;
                 case 'editTransaction':
@@ -3612,6 +3816,9 @@
                         $customer_id = (int)($transaction->customer_id ?? 0);
                         $creditor_id = (int)($transaction->creditor_id ?? 0);
                         $book_id = (int)$transaction->book_id;
+
+                        require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
+                        khFhRetireDraftForSource($book_id, $id, (int)auth()->id, 'delete');
 
                         // Keep transaction history before deletion
                         $tracked = trackTransactionEdits($id,'delete');
