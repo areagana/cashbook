@@ -1,5 +1,6 @@
 <?php
 require_once(__DIR__.'/../assets/functions.php');
+require_once __DIR__ . '/../assets/sms_credits.php';
 if (isVerified())
 {
     pageHeader('Home');
@@ -8,6 +9,20 @@ if (isVerified())
     if (!$business && isset(auth()->business_id))
     {
         $business = businessFindId(auth()->business_id);
+    }
+
+    $smsBusinessId = (int) ($business->id ?? 0);
+    $smsIsSuperAdmin = khIsSuperAdmin();
+    $smsEligibleBusinesses = $smsIsSuperAdmin ? [] : khSmsPurchasingBusinesses((int) auth()->id);
+    if ($smsIsSuperAdmin || $smsEligibleBusinesses) {
+        $smsDashboardQuery = isset($smsEligibleBusinesses[$smsBusinessId]) ? '?business_id=' . $smsBusinessId : '';
+        ?>
+        <div class="container-fluid px-4 pt-3">
+            <a class="btn btn-sm btn-outline-primary" href="../customers/sms/dashboard.php<?=$smsDashboardQuery;?>">
+                <i class="fa fa-comment"></i> SMS Dashboard
+            </a>
+        </div>
+        <?php
     }
 
     /*
@@ -65,6 +80,8 @@ if (isVerified())
     }
 
     $books = [];
+    $archivedBooks = [];
+    $archiveAvailable = $isVerifiedBusinessOwner && khBookArchiveAvailable();
 
     $totalCredits = 0;
     $totalDebits = 0;
@@ -118,6 +135,7 @@ if (isVerified())
 
             $balance = $credits - $debits;
 
+            $book['details'] = $book['details'] ?? $book['Details'] ?? '';
             $book['credits'] = $credits;
             $book['debits'] = $debits;
             $book['balance'] = $balance;
@@ -128,12 +146,35 @@ if (isVerified())
             |--------------------------------------------------------------------------
             */
 
+            if (!empty($book['archived_at'])) {
+                $archivedBooks[] = $book;
+                continue;
+            }
+
             $totalCredits += $credits;
             $totalDebits += $debits;
             $totalBalance += $balance;
 
             $books[] = $book;
         }
+    }
+
+    $showBusinessGuide = true;
+    if ($books || $archivedBooks) {
+        $bookScope = $canViewAllBusinessBooks ? '' : '
+            AND EXISTS (
+                SELECT 1 FROM cashbook_book_users assignment
+                WHERE assignment.book_id=book.id AND assignment.user_id=?
+            )';
+        $transaction = prepared_statements(
+            'SELECT 1 FROM cashbook_books book
+             WHERE book.business_id=?' . $bookScope . '
+               AND EXISTS (SELECT 1 FROM cashbook_transactions tx WHERE tx.book_id=book.id)
+             LIMIT 1',
+            $canViewAllBusinessBooks ? 'i' : 'ii',
+            $canViewAllBusinessBooks ? [$businessId] : [$businessId, $currentUserId]
+        );
+        $showBusinessGuide = $transaction->num_rows === 0;
     }
 
     $totalBooks = count($books);
@@ -148,6 +189,8 @@ if (isVerified())
 ?>
 
 <style>
+
+    #kashhubGettingStarted[hidden], #khGettingAround[hidden] { display: none !important; }
 
     .business-home
     {
@@ -1044,6 +1087,7 @@ if (isVerified())
     <!-- ============================================================
          NEW USER QUICK START - ROLE AWARE, NO EXTRA DATABASE TABLES
     ============================================================= -->
+    <?php if ($showBusinessGuide): ?>
     <section class="kh-start" id="kashhubGettingStarted" data-storage-key="<?=htmlspecialchars($onboardingKey, ENT_QUOTES);?>">
         <div class="kh-start-head">
             <div>
@@ -1091,30 +1135,56 @@ if (isVerified())
             <div class="small text-muted mt-3"><i class="fa fa-lightbulb-o text-warning mr-1"></i> Tip: Mark each step complete as you go. Progress is saved in this browser, not in your business records.</div>
         </div>
     </section>
+    <?php endif; ?>
 
     <?php if ($isVerifiedBusinessOwner): ?>
-    <div id="khManageBookModal" class="side-modal" style="display:none; z-index:9999;">
-        <div class="side-modal-header">
-            <h3 id="khManageBookHeading">Manage book</h3>
-            <button type="button" id="khManageBookClose" class="btn btn-light">&times;</button>
-        </div>
-        <div class="side-modal-content">
-            <form id="khManageBookForm" method="post" action="../books/save/index.php">
+    <dialog id="khManageBookModal" class="rounded shadow border-0 p-0" aria-labelledby="khManageBookHeading">
+        <form id="khManageBookForm" method="post" action="../books/save/index.php">
+            <div class="border-bottom px-4 py-3">
+                <h5 class="mb-0" id="khManageBookHeading">Manage book</h5>
+            </div>
+            <div class="px-4 py-3">
                 <input type="hidden" name="business_id" value="<?= (int)$businessId; ?>">
                 <input type="hidden" name="book_id" value="">
                 <input type="hidden" name="book_csrf" value="<?= htmlspecialchars($_SESSION['kh_book_csrf'], ENT_QUOTES, 'UTF-8'); ?>">
-                <input type="hidden" name="manageBusinessBook" value="edit">
-                <div id="khManageBookFields">
-                    <div class="form-group"><label>Book title</label>
-                        <input class="form-control" name="book_title" maxlength="190" required></div>
-                    <div class="form-group"><label>Book details</label>
-                        <textarea class="form-control" name="book_details" rows="3"></textarea></div>
-                </div>
-                <p id="khManageBookNotice" class="alert alert-warning" hidden></p>
-                <button type="submit" id="khManageBookSubmit" class="btn btn-primary btn-flat">Save changes</button>
-            </form>
-        </div>
-    </div>
+                <input type="hidden" name="manageBusinessBook" value="">
+                <fieldset id="khManageBookFields">
+                    <div class="form-group">
+                        <label for="khEditBookTitle">Book title</label>
+                        <input id="khEditBookTitle" class="form-control" name="book_title" maxlength="190" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="khEditBookDetails">Book details</label>
+                        <textarea id="khEditBookDetails" class="form-control" name="book_details" rows="3"></textarea>
+                    </div>
+                    <div id="khBookPasswordField" class="form-group mb-0" hidden>
+                        <label for="khBookEditPassword">Confirm with your password</label>
+                        <input id="khBookEditPassword" class="form-control" type="password" name="owner_password" autocomplete="current-password">
+                    </div>
+                </fieldset>
+                <p id="khManageBookNotice" class="mb-0" hidden></p>
+            </div>
+            <div class="border-top px-4 py-3 d-flex justify-content-end">
+                <button type="button" id="khManageBookClose" class="btn btn-light mr-2" autofocus>Cancel</button>
+                <button type="submit" id="khManageBookSubmit" class="btn btn-primary">Save changes</button>
+            </div>
+        </form>
+    </dialog>
+    <style>
+        #khManageBookModal {
+            position: fixed;
+            inset: 0;
+            margin: auto;
+            width: min(30rem, calc(100% - 2rem));
+            height: fit-content;
+            max-height: calc(100% - 2rem);
+            overflow: auto;
+        }
+
+        #khManageBookModal::backdrop {
+            background: rgba(0, 0, 0, .45);
+        }
+    </style>
     <?php endif; ?>
 
     <!-- ============================================================
@@ -1280,7 +1350,7 @@ if (isVerified())
              BUSINESS BOOKS
         ========================================================= -->
 
-        <div class="col-xl-8 mb-4">
+        <div id="khBusinessBooksColumn" class="<?= $showBusinessGuide ? 'col-xl-8' : 'col-12'; ?> mb-4">
 
             <div class="business-panel">
 
@@ -1341,16 +1411,30 @@ if (isVerified())
 
 
 
-                <?php if($totalBooks > 0): ?>
+                <?php if($books || $archivedBooks): ?>
 
 
                     <div class="business-book-list">
 
 
-                        <?php foreach($books as $book): ?>
+                        <?php foreach(array_merge($books, $archivedBooks) as $bookIndex => $book): ?>
+                            <?php if ($bookIndex === $totalBooks): ?>
+                                <h3 class="h6 mt-3 mb-1" style="grid-column: 1 / -1;">Archived books</h3>
+                            <?php endif; ?>
 
 
                             <?php
+
+                            $isArchived = !empty($book['archived_at']);
+                            $hasRecords = false;
+                            if ($isVerifiedBusinessOwner) {
+                                try {
+                                    $hasRecords = khBookHasStoredData((int) $book['id']);
+                                } catch (Throwable $error) {
+                                    $hasRecords = true;
+                                    error_log('KashHub book records check: ' . $error->getMessage());
+                                }
+                            }
 
                             $encryptedBookId =
                                 encryptor(
@@ -1367,7 +1451,7 @@ if (isVerified())
                             ?>
 
 
-                            <div class="business-book">
+                            <div class="business-book" id="book-<?= (int) $book['id']; ?>">
 
 
                                 <!-- ICON -->
@@ -1386,6 +1470,7 @@ if (isVerified())
 
 
                                     <div class="business-book-name">
+                                        <?php if ($isArchived): ?><span class="badge badge-secondary">Archived</span><?php endif; ?>
 
                                         <?=htmlspecialchars(
                                             $book['name']
@@ -1515,17 +1600,24 @@ if (isVerified())
 
 
                                     <?php if ($isVerifiedBusinessOwner): ?>
-                                        <button type="button" class="btn btn-sm btn-outline-primary btn-flat kh-edit-book"
+                                        <button type="button" class="btn btn-sm btn-outline-primary btn-flat kh-book-action"
+                                            data-action="edit"
+                                            data-has-records="<?= $hasRecords ? '1' : '0'; ?>"
                                             data-id="<?= (int)$book['id']; ?>"
                                             data-name="<?= htmlspecialchars($book['name'], ENT_QUOTES, 'UTF-8'); ?>"
-                                            data-details="<?= htmlspecialchars($book['details'] ?? '', ENT_QUOTES, 'UTF-8'); ?>">
+                                            data-details="<?= htmlspecialchars($book['details'], ENT_QUOTES, 'UTF-8'); ?>">
                                             <i class="fa fa-edit"></i> Edit
                                         </button>
-                                        <button type="button" class="btn btn-sm btn-outline-danger btn-flat kh-delete-book"
-                                            data-id="<?= (int)$book['id']; ?>"
-                                            data-name="<?= htmlspecialchars($book['name'], ENT_QUOTES, 'UTF-8'); ?>">
-                                            <i class="fa fa-trash"></i> Delete
-                                        </button>
+                                        <?php if ($isArchived || !$hasRecords || $archiveAvailable): ?>
+                                            <?php $bookAction = $isArchived ? 'restore' : ($hasRecords ? 'archive' : 'delete'); ?>
+                                            <button type="button"
+                                                class="btn btn-sm btn-outline-<?= $bookAction === 'delete' ? 'danger' : 'secondary'; ?> btn-flat kh-book-action"
+                                                data-action="<?= $bookAction; ?>"
+                                                data-id="<?= (int)$book['id']; ?>"
+                                                data-name="<?= htmlspecialchars($book['name'], ENT_QUOTES, 'UTF-8'); ?>">
+                                                <?= ucfirst($bookAction); ?>
+                                            </button>
+                                        <?php endif; ?>
                                     <?php endif; ?>
                                 </div>
 
@@ -1614,7 +1706,8 @@ if (isVerified())
              GETTING AROUND
         ========================================================= -->
 
-        <div class="col-xl-4 mb-4">
+        <?php if ($showBusinessGuide): ?>
+        <div class="col-xl-4 mb-4" id="khGettingAround">
 
             <div class="business-panel">
 
@@ -1780,7 +1873,7 @@ if (isVerified())
             </div>
 
         </div>
-
+        <?php endif; ?>
 
     </div>
 
@@ -1793,6 +1886,7 @@ if (isVerified())
 <!-- ================================================================
      QUICK START TOUR - KASHHUB CUSTOM CENTRAL MODAL
 ================================================================ -->
+<?php if ($showBusinessGuide): ?>
 <div class="p-0 bg-white central-modal absolute border shadow kh-tour-modal" id="khOnboardingTour" role="dialog" aria-modal="true" aria-labelledby="khTourTitle">
     <div class="central-modal-header bg-success">
         <h3 class="central-modal-title text-white" id="khTourTitle">Welcome to KashHub</h3>
@@ -1808,6 +1902,8 @@ if (isVerified())
         </div>
     </div>
 </div>
+
+<?php endif; ?>
 
 <!-- ================================================================
      CREATE BUSINESS BOOK MODAL
@@ -2088,6 +2184,9 @@ document.addEventListener(
         {
             const key = gettingStarted.dataset.storageKey;
             const checks = Array.from(gettingStarted.querySelectorAll('.kh-onboarding-check'));
+            const gettingAround = document.getElementById('khGettingAround');
+            const booksColumn = document.getElementById('khBusinessBooksColumn');
+            const tour = document.getElementById('khOnboardingTour');
             let completed = [];
             try { completed = JSON.parse(localStorage.getItem(key) || '[]'); }
             catch (error) { completed = []; }
@@ -2100,6 +2199,13 @@ document.addEventListener(
                 document.getElementById('khProgressFill').style.width = (count / checks.length * 100) + '%';
                 try { localStorage.setItem(key, JSON.stringify(checks.filter(check => check.checked).map(check => check.dataset.step))); }
                 catch (error) { /* Browser storage may be unavailable. */ }
+                if (checks.length > 0 && count === checks.length) {
+                    gettingStarted.hidden = true;
+                    gettingAround.hidden = true;
+                    tour.style.display = 'none';
+                    booksColumn.classList.remove('col-xl-8');
+                    booksColumn.classList.add('col-12');
+                }
             }
             checks.forEach(check => {
                 check.checked = completed.includes(check.dataset.step);
@@ -2115,7 +2221,6 @@ document.addEventListener(
                 guideToggle.setAttribute('aria-expanded', String(!hidden));
             });
 
-            const tour = document.getElementById('khOnboardingTour');
             const pages = Array.from(tour.querySelectorAll('.kh-tour-page'));
             const back = document.getElementById('khTourPrevious');
             const next = document.getElementById('khTourNext');
@@ -2142,40 +2247,49 @@ document.addEventListener(
             renderTour();
         }
 
-        // Manage book details. Backend always checks ownership and records.
-        document.querySelectorAll('.kh-edit-book').forEach(function(button) {
-            button.addEventListener('click', function() {
-                const form = document.getElementById('khManageBookForm');
-                form.querySelector('[name="book_id"]').value = button.dataset.id;
-                form.querySelector('[name="manageBusinessBook"]').value = 'edit';
-                form.querySelector('[name="book_title"]').value = button.dataset.name;
-                form.querySelector('[name="book_details"]').value = button.dataset.details;
-                document.getElementById('khManageBookHeading').textContent = 'Edit business book';
-                document.getElementById('khManageBookFields').hidden = false;
-                form.querySelector('[name="book_title"]').required = true;
-                document.getElementById('khManageBookNotice').hidden = true;
-                document.getElementById('khManageBookSubmit').textContent = 'Save changes';
-                document.getElementById('khManageBookModal').style.display = 'block';
+        const bookDialog = document.getElementById('khManageBookModal');
+        if (bookDialog) {
+            const form = document.getElementById('khManageBookForm');
+            const fields = document.getElementById('khManageBookFields');
+            const notice = document.getElementById('khManageBookNotice');
+            const heading = document.getElementById('khManageBookHeading');
+            const submit = document.getElementById('khManageBookSubmit');
+            const passwordField = document.getElementById('khBookPasswordField');
+            const password = form.elements.namedItem('owner_password');
+
+            document.querySelectorAll('.kh-book-action').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    const action = button.dataset.action;
+                    const name = button.dataset.name;
+                    const editing = action === 'edit';
+                    const needsPassword = editing && button.dataset.hasRecords === '1';
+                    const actions = {
+                        edit: ['Edit book details', 'Save changes', ''],
+                        delete: ['Delete empty book', 'Delete book', 'Permanently delete "' + name + '"?'],
+                        archive: ['Archive book', 'Archive book', 'Move "' + name + '" out of the active books list? Its records will be kept.'],
+                        restore: ['Restore book', 'Restore book', 'Return "' + name + '" to the active books list?']
+                    };
+                    form.reset();
+                    form.elements.namedItem('book_id').value = button.dataset.id;
+                    form.elements.namedItem('manageBusinessBook').value = action;
+                    form.elements.namedItem('book_title').value = editing ? name : '';
+                    form.elements.namedItem('book_details').value = editing ? button.dataset.details : '';
+                    fields.hidden = fields.disabled = !editing;
+                    passwordField.hidden = password.disabled = !needsPassword;
+                    password.required = needsPassword;
+                    notice.hidden = editing;
+                    heading.textContent = actions[action][0];
+                    submit.textContent = actions[action][1];
+                    notice.textContent = actions[action][2];
+                    submit.className = 'btn ' + (action === 'delete' ? 'btn-danger' : 'btn-primary');
+                    bookDialog.showModal();
+                    if (editing) form.elements.namedItem('book_title').focus();
+                });
             });
-        });
-        document.querySelectorAll('.kh-delete-book').forEach(function(button) {
-            button.addEventListener('click', function() {
-                const form = document.getElementById('khManageBookForm');
-                form.querySelector('[name="book_id"]').value = button.dataset.id;
-                form.querySelector('[name="manageBusinessBook"]').value = 'delete';
-                document.getElementById('khManageBookHeading').textContent = 'Delete empty book';
-                document.getElementById('khManageBookNotice').textContent =
-                    'Delete "' + button.dataset.name + '"? This is permanent. Books containing any records cannot be deleted.';
-                document.getElementById('khManageBookFields').hidden = true;
-                form.querySelector('[name="book_title"]').required = false;
-                document.getElementById('khManageBookNotice').hidden = false;
-                document.getElementById('khManageBookSubmit').textContent = 'Delete book';
-                document.getElementById('khManageBookModal').style.display = 'block';
+            document.getElementById('khManageBookClose').addEventListener('click', function () {
+                bookDialog.close();
             });
-        });
-        document.getElementById('khManageBookClose')?.addEventListener('click', function() {
-            document.getElementById('khManageBookModal').style.display = 'none';
-        });
+        }
 
         /*
         |--------------------------------------------------------------------------

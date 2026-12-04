@@ -9,6 +9,7 @@
             $action = request('action');
             switch($action)
             {
+                case 'partyArchive': khPartyArchiveAction('creditors'); break;
                 case 'creditor-details':
                     /* 1. Creditor and existing ledger source */
                     $id = (int)request('creditor_id');
@@ -18,7 +19,7 @@
                         break;
                     }
                     $book_id = (int)$creditor->book_id;
-                    // Keep the application's existing authenticated book-access check here.
+                    if (!khCan('creditors.view',$book_id)) { http_response_code(403); exit('Book access denied.'); }
                     $esc = static function($value) {
                         return htmlspecialchars((string)($value ?? ''), ENT_QUOTES, 'UTF-8');
                     };
@@ -159,8 +160,6 @@
                                             <td class="kh-num"><?=((float)($r['debit_amount'] ?? 0) != 0) ? $money($r['debit_amount']) : '—';?></td>
                                             <td class="kh-num"><strong><?=$money($r['statement_balance']);?></strong></td>
                                             <td class="kh-actions kh-nowrap">
-                                                <button type="button" class="btn btn-sm btn-flat btn-outline-info transfer-credit" data-id="<?=(int)$r['id'];?>" data-trans_id="<?=(int)$r['transaction_id'];?>" title="Transfer"><i class="fa fa-share"></i></button>
-                                                <button type="button" class="btn btn-sm btn-flat btn-outline-danger delete-credit" data-id="<?=(int)$r['id'];?>" data-trans_id="<?=(int)$r['transaction_id'];?>" title="Delete"><i class="fa fa-trash"></i></button>
                                             </td>
                                         </tr>
                                         <?php endforeach; ?>
@@ -183,20 +182,50 @@
                     <?php
                 break;
                 case 'deletecreditor':
-                    $id = request('id');
-
-                    // delete customer
-                    $stmt = "DELETE FROM cashbook_creditors WHERE id = ?";
-                    $res = prepared_statements($stmt,'i',[$id]);
-                    if($res)
-                    {
-                        echo "Success";
+                    header('Content-Type: application/json; charset=utf-8');
+                    $reply = static function(bool $ok, string $message, int $status=200): void {
+                        http_response_code($status);
+                        echo json_encode(['success'=>$ok,'message'=>$message]);
+                        exit;
+                    };
+                    if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !hasRole(['owner','partner','superadministrator']) || empty($_SESSION['kh_creditor_delete_csrf']) || !hash_equals($_SESSION['kh_creditor_delete_csrf'], (string)($_POST['csrf_token'] ?? ''))) $reply(false,'Unauthorized deletion request.',403);
+                    $id = filter_var($_POST['id'] ?? null, FILTER_VALIDATE_INT);
+                    if (!$id || $id < 1) $reply(false,'Invalid creditor.',400);
+                    try {
+                        $creditor = creditorFind($id);
+                        if (!$creditor) $reply(false,'Creditor not found.',404);
+                        $bookId = (int)$creditor->book_id;
+                        if (!khCan('creditors.view',$bookId)) $reply(false,'Access denied.',403);
+                        $server->begin_transaction();
+                        khFhLockPeriodBook($bookId);
+                        $locked = prepared_statements('SELECT id FROM cashbook_creditors WHERE id=? AND book_id=? FOR UPDATE','ii',[$id,$bookId]);
+                        if (!$locked || $locked->num_rows !== 1) throw new DomainException('Creditor not found in this book.');
+                        // Fail closed: inspect conventional references and declared foreign keys.
+                        $refs = prepared_statements("SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND LEFT(TABLE_NAME,9)='cashbook_' AND COLUMN_NAME IN ('creditor_id','from_creditor_id','to_creditor_id') UNION SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME='cashbook_creditors' AND REFERENCED_COLUMN_NAME='id'");
+                        if (!$refs) throw new RuntimeException('Unable to inspect dependencies.');
+                        while ($ref = $refs->fetch_assoc()) {
+                            $table=$ref['TABLE_NAME']; $column=$ref['COLUMN_NAME'];
+                            if (!preg_match('/^[a-zA-Z0-9_]+$/D',$table) || !preg_match('/^[a-zA-Z0-9_]+$/D',$column)) throw new RuntimeException('Invalid dependency metadata.');
+                            $found=prepared_statements("SELECT 1 FROM `$table` WHERE `$column`=? LIMIT 1 FOR UPDATE",'i',[$id]);
+                            if (!$found) throw new RuntimeException('Unable to check creditor dependencies.');
+                            if ($found->num_rows) throw new DomainException('Creditor has linked records and cannot be deleted. Preserve the account and its history.');
+                        }
+                        $stmt=$server->prepare('DELETE FROM cashbook_creditors WHERE id=? AND book_id=?');
+                        $stmt->bind_param('ii',$id,$bookId);
+                        if (!$stmt->execute() || $stmt->affected_rows !== 1) throw new RuntimeException('Deletion failed.');
+                        $server->commit();
+                        $reply(true,'Creditor deleted successfully.');
+                    } catch (Throwable $e) {
+                        $server->rollback();
+                        error_log('Creditor deletion: '.$e->getMessage());
+                        $reply(false,$e instanceof DomainException ? $e->getMessage() : 'Unable to safely delete creditor.',409);
                     }
-                    break;
                 case 'creditor-edit':
                         $id = request('creditor_id');
                         $Creditor = creditorFind($id);
+                        if (!$Creditor || !hasRole(['owner','partner','superadministrator']) || !khCan('creditors.view',(int)$Creditor->book_id)) { http_response_code(403); exit('Access denied.'); }
                         $bkid = $Creditor->book_id;
+                        if (!empty($Creditor->archived_at)) { http_response_code(422); exit('Restore this creditor before editing.'); }
                         $bal = getCreditorBalance($id);
 
                         ?>
@@ -247,304 +276,11 @@
                     break;
 
                 case 'findItems':
-                        $id = request('id');
-                        $bkid = request('book_id');
-                        $stmt = "SELECT ci.id,ci.name AS item,cci.customer_id,cci.item_id FROM cashbook_items ci
-                                    LEFT JOIN (
-                                        SELECT DISTINCT customer_id, item_id
-                                        FROM cashbook_customer_items
-                                        WHERE customer_id = ?
-                                    ) cci ON cci.item_id = ci.id 
-                                WHERE ci.book_id = ? ORDER BY ci.name ASC ";
-                        $res = prepared_statements($stmt,'ii',[$id,$bkid]);
-                    ?>
-                        <form action="save/index.php" method="post">
-                            <input type="hidden" name="customer_id" value="<?=$id;?>">
-                            <input type="hidden" name="action" value="AttachItems">
-                            <div class="p-2 col-lg-3 col-3">
-                                <?php
-                                    $attached_all =[];
-                                    while($r = $res->fetch_assoc()):
-                                        $attached = !empty($r['customer_id']);
-                                        if ($attached && !in_array($r['item_id'],$attached_all)) {
-                                            $attached_all[] = $r['item_id'];
-                                            ?>
-                                            <div class="row mx-1">
-                                                <div class="col p-2">
-                                                    <div class="form-check">
-                                                        <input type="checkbox" name="item_id[]" id="item<?=$r['id'];?>" value="<?=$r['id'];?>" class="form-check-input" checked>
-                                                        <label class='form-check-label' for="item<?=$r['id'];?>"><?=$r['item'];?></label>
-                                                    </div>
-                                                </div>
-                                            </div>
-                                            <?php
-                                        } else {
-                                            ?>
-                                                <div class="row mx-1">
-                                                    <div class="col p-2">
-                                                        <div class="form-check">
-                                                            <input type="checkbox" name="item_id[]" id="item<?=$r['id'];?>" value="<?=$r['id'];?>" class="form-check-input">
-                                                            <label class='form-check-label' for="item<?=$r['id'];?>"><?=$r['item'];?></label>
-                                                        </div>
-                                                    </div>
-                                                </div>
-                                            <?php
-                                        }
-                                    endwhile;
-                                ?>
-                            </div>
-                            <div class="P-2">
-                                <button type="submit" name='AttachItems' class="btn btn-flat btn-primary right">Save</button>
-                            </div>
-                        </form>
-                    <?php
-                    break;
                 case 'AttachItems':
-                        $customer_id = request('customer_id');
-                        $items = $_POST['item_id'];
-
-                        // loop data entry
-                        $stmt = "INSERT IGNORE INTO cashbook_customer_items (customer_id, item_id) VALUES (?, ?)";
-                        // check to detach
-                        $query = "SELECT item_id FROM cashbook_customer_items WHERE customer_id = ?";
-                        $res = prepared_statements($query,'i',[$customer_id]);
-                        $available =[];
-
-                        while($r = $res->fetch_assoc())
-                        {
-                            $available[] = $r['item_id'];
-
-                            // detach existing if not selected
-                            if(!in_array($r['item_id'],$items))
-                            {
-                                customerDettachItem($customer_id,$r['item_id']);
-                            }
-                        }
-
-                        // attach all selected items
-                        foreach($items as $item)
-                        {
-                            prepared_statements($stmt,'ii',[$customer_id,$item]);
-                        }
-                        $_SESSION['success'] = "Data saved";
-                        redirect(back());
-                    break;
-
                 case 'fetchCreditors':
-                    $trans = request('trans_id');
-                    $transaction = transactionFind($trans);
-                    $book_id = $transaction->book_id;
-
-                    // fetch creditors
-                    $stmt = "SELECT * FROM cashbook_creditors WHERE book_id = ?";
-                    $res = prepared_statements($stmt,'i',[$book_id]);
-
-                    echo "<option value=''>-- select --</option>";
-                    while($r = $res->fetch_assoc())
-                    {
-                        ?>
-                            <option value="<?=$r['id'];?>"><?=$r['name'];?></option>
-                        <?php
-                    }
-
-                    break;
-
                 case 'transferTrans':
-                        $creditor_id = (int)request('creditor_id');
-                        $trans_id    = (int)request('trans_id');
-                        $id          = (int)request('id');
-
-                        /*
-                        ==========================================================
-                        VALIDATE INPUT
-                        ==========================================================
-                        */
-
-                        if ($creditor_id <= 0 || $trans_id <= 0 || $id <= 0) {
-
-                            $_SESSION['error'] = "Invalid transfer information";
-                            break;
-                        }
-
-                        /*
-                        ==========================================================
-                        FIND CREDITOR LEDGER RECORD
-                        ==========================================================
-                        */
-
-                        $sql = "
-                            SELECT *
-                            FROM cashbook_creditor_ledger
-                            WHERE id = ?
-                            LIMIT 1
-                        ";
-
-                        $res = prepared_statements(
-                            $sql,
-                            'i',
-                            [$id]
-                        );
-
-                        if (!$res || $res->num_rows === 0) {
-
-                            $_SESSION['error'] =
-                                "Creditor transaction could not be found";
-
-                            break;
-                        }
-
-                        $row = myObject($res->fetch_assoc());
-
-                        $old_creditor_id = (int)$row->creditor_id;
-                        $book_id         = (int)$row->book_id;
-
-                        /*
-                        ==========================================================
-                        DON'T TRANSFER TO THE SAME CREDITOR
-                        ==========================================================
-                        */
-
-                        if ($old_creditor_id === $creditor_id) {
-
-                            $_SESSION['error'] =
-                                "The transaction already belongs to this creditor";
-
-                            break;
-                        }
-
-                        /*
-                        ==========================================================
-                        VERIFY TRANSACTION
-                        ==========================================================
-                        */
-
-                        $transaction = transactionFind($trans_id);
-
-                        if (!$transaction) {
-
-                            $_SESSION['error'] =
-                                "Transaction could not be found";
-
-                            break;
-                        }
-
-                        /*
-                        ==========================================================
-                        START DATABASE TRANSACTION
-                        ==========================================================
-                        */
-
-                        mysqli_begin_transaction($server);
-
-                        try {
-
-                            /*
-                            ======================================================
-                            1. TRANSFER CREDITOR LEDGER RECORD
-                            ======================================================
-                            */
-
-                            $sql = "
-                                UPDATE cashbook_creditor_ledger
-                                SET creditor_id = ?
-                                WHERE id = ?
-                                AND book_id = ?
-                            ";
-
-                            $res = prepared_statements(
-                                $sql,
-                                'iii',
-                                [
-                                    $creditor_id,
-                                    $id,
-                                    $book_id
-                                ]
-                            );
-
-                            if ($res === false) {
-                                throw new Exception(
-                                    "Failed to transfer creditor ledger"
-                                );
-                            }
-
-                            /*
-                            ======================================================
-                            2. UPDATE MAIN CASHBOOK TRANSACTION
-                            ======================================================
-                            */
-
-                            $sql = "
-                                UPDATE cashbook_transactions
-                                SET creditor_id = ?
-                                WHERE id = ?
-                                AND book_id = ?
-                            ";
-
-                            $res = prepared_statements(
-                                $sql,
-                                'iii',
-                                [
-                                    $creditor_id,
-                                    $trans_id,
-                                    $book_id
-                                ]
-                            );
-
-                            if ($res === false) {
-                                throw new Exception(
-                                    "Failed to update main transaction creditor"
-                                );
-                            }
-
-                            /*
-                            ======================================================
-                            3. REBUILD OLD CREDITOR BALANCE
-                            ======================================================
-                            */
-
-                            $oldBalance = rebuildCreditorBalance(
-                                $old_creditor_id,
-                                $book_id
-                            );
-
-                            /*
-                            ======================================================
-                            4. REBUILD NEW CREDITOR BALANCE
-                            ======================================================
-                            */
-
-                            $newBalance = rebuildCreditorBalance(
-                                $creditor_id,
-                                $book_id
-                            );
-
-                            /*
-                            ======================================================
-                            5. COMMIT EVERYTHING
-                            ======================================================
-                            */
-
-                            mysqli_commit($server);
-
-                            $_SESSION['success'] =
-                                "Transaction successfully transferred";
-
-                        } catch (Throwable $e) {
-
-                            /*
-                            ======================================================
-                            ROLLBACK
-                            ======================================================
-                            */
-
-                            mysqli_rollback($server);
-
-                            $_SESSION['error'] =
-                                "Error transferring transaction: "
-                                . $e->getMessage();
-                        }
-
-                    break;
+                    http_response_code(403);
+                    exit('Legacy action disabled pending accounting-safe implementation.');
             }
         }
     }else{

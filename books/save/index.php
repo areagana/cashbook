@@ -1,4 +1,40 @@
 <?php
+    // Isolate JSON purchase responses from incidental include/helper output.
+    $khPurchaseJson = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+        && ($_POST['action'] ?? '') === 'SaveForm'
+        && ($_POST['form'] ?? '') === 'newPurchaseSave';
+    if ($khPurchaseJson) {
+        $khPurchaseBufferLevel = ob_get_level();
+        ob_start();
+        ini_set('display_errors', '0');
+        ini_set('log_errors', '1');
+    }
+    function khPurchaseRespond(array $payload, int $status = 200): void {
+        global $khPurchaseJson, $khPurchaseBufferLevel;
+        if ($khPurchaseJson) {
+            while (ob_get_level() > $khPurchaseBufferLevel) {
+                $noise = ob_get_clean();
+                if (trim((string)$noise) !== '') error_log('Purchase response: discarded incidental output ('.strlen($noise).' bytes)');
+            }
+        }
+        http_response_code($status);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
+        exit;
+    }
+    // Effective selling rate for the existing integer transaction/receipt schema.
+    function khSaleStoredRate(string $type, float $amount, float $quantity): ?int {
+        if (!in_array($type, ['cash_sale', 'credit_sale'], true)) return null;
+        if (!is_finite($quantity) || $quantity < 0 || $quantity > 2147483647 || abs($quantity-round($quantity)) > 0.000001) {
+            throw new DomainException('Sale quantity must be a non-negative whole number under the current schema.');
+        }
+        if ($quantity == 0) return null;
+        $rate = $amount / $quantity;
+        // A non-integral effective rate cannot be represented exactly in INT.
+        return is_finite($rate) && $rate > 0 && $rate <= 2147483647 && abs($rate-round($rate)) < 0.000001
+            ? (int)round($rate) : null;
+    }
+
     // session_start();
     error_reporting(E_ALL);
     require_once(__dir__.'/../../assets/functions.php');
@@ -32,7 +68,7 @@
 
             // Never trust the business_id submitted by the browser.
             $businessResult = prepared_statements(
-                'SELECT id FROM cashbook_business_profile WHERE id = ? LIMIT 1',
+                'SELECT user_id FROM cashbook_business_profile WHERE id = ? LIMIT 1',
                 'i',
                 [$businessId]
             );
@@ -43,7 +79,8 @@
                 exit;
             }
 
-            $isOwner = khIsRegisteredBusinessOwner($businessId);
+            $business = $businessResult->fetch_assoc();
+            $isOwner = $userId > 0 && $userId === (int) $business['user_id'];
             $canCreate = $isOwner
                 || (function_exists('khCan') && khCan('books.create', 0, $businessId));
 
@@ -91,50 +128,6 @@
         }
 
         /* =============================================================
-           BOOK CONTENT CHECK — FAIL CLOSED ON UNKNOWN DEPENDENCIES
-           ============================================================= */
-        function khBookHasStoredData($bookId)
-        {
-            $tables = prepared_statements(
-                "SELECT DISTINCT TABLE_NAME FROM information_schema.COLUMNS " .
-                "WHERE TABLE_SCHEMA=DATABASE() AND COLUMN_NAME='book_id' " .
-                "AND TABLE_NAME LIKE 'cashbook\\_%'"
-            );
-
-            while ($row = $tables->fetch_assoc()) {
-                $table = $row['TABLE_NAME'];
-                if (in_array($table, ['cashbook_books', 'cashbook_book_users'], true)) continue;
-                if (!preg_match('/^[a-zA-Z0-9_]+$/', $table)) {
-                    throw new RuntimeException('Invalid database table metadata.');
-                }
-                $records = prepared_statements(
-                    "SELECT 1 FROM `{$table}` WHERE book_id=? LIMIT 1", 'i', [$bookId]
-                );
-                if ($records && $records->num_rows > 0) return true;
-            }
-
-            $relations = prepared_statements(
-                "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE " .
-                "WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_SCHEMA=DATABASE() " .
-                "AND REFERENCED_TABLE_NAME='cashbook_books' AND REFERENCED_COLUMN_NAME='id'"
-            );
-            while ($row = $relations->fetch_assoc()) {
-                $table = $row['TABLE_NAME'];
-                $column = $row['COLUMN_NAME'];
-                if ($table === 'cashbook_book_users') continue;
-                if (!preg_match('/^[a-zA-Z0-9_]+$/', $table) ||
-                    !preg_match('/^[a-zA-Z0-9_]+$/', $column)) {
-                    throw new RuntimeException('Invalid foreign key metadata.');
-                }
-                $records = prepared_statements(
-                    "SELECT 1 FROM `{$table}` WHERE `{$column}`=? LIMIT 1", 'i', [$bookId]
-                );
-                if ($records && $records->num_rows > 0) return true;
-            }
-            return false;
-        }
-
-        /* =============================================================
            EDIT / DELETE BOOK — OWNER ONLY, CSRF PROTECTED
            ============================================================= */
         if (isset($_POST['manageBusinessBook']))
@@ -152,8 +145,9 @@
                 exit;
             }
 
-            if ($bookId <= 0 || $businessId <= 0 ||
-                !function_exists('khOwnsBusiness') || !khOwnsBusiness($businessId)) {
+            $owner = businessFindId($businessId);
+            if ($bookId <= 0 || $businessId <= 0 || !$owner ||
+                (int) auth()->id <= 0 || (int) $owner->user_id !== (int) auth()->id) {
                 $_SESSION['error'] = 'Only the verified business owner can change or delete books.';
                 redirect($returnUrl);
                 exit;
@@ -162,7 +156,7 @@
             try {
                 $server->begin_transaction();
                 $bookResult = prepared_statements(
-                    'SELECT id, name FROM cashbook_books WHERE id=? AND business_id=? FOR UPDATE',
+                    'SELECT * FROM cashbook_books WHERE id=? AND business_id=? FOR UPDATE',
                     'ii', [$bookId, $businessId]
                 );
                 $book = $bookResult ? $bookResult->fetch_assoc() : null;
@@ -206,10 +200,30 @@
                         'ssii', [$name, $details, $bookId, $businessId]
                     );
                     $success = 'Book details updated successfully.';
+                } elseif ($operation === 'archive' || $operation === 'restore') {
+                    if (!array_key_exists('archived_at', $book)) {
+                        throw new DomainException('Run the book archive database migration before using this action.');
+                    }
+                    if ($operation === 'archive') {
+                        prepared_statements(
+                            'UPDATE cashbook_books SET archived_at=COALESCE(archived_at, NOW()) WHERE id=? AND business_id=?',
+                            'ii', [$bookId, $businessId]
+                        );
+                        $success = 'Book archived successfully.';
+                    } else {
+                        prepared_statements(
+                            'UPDATE cashbook_books SET archived_at=NULL WHERE id=? AND business_id=?',
+                            'ii', [$bookId, $businessId]
+                        );
+                        $success = 'Book restored successfully.';
+                    }
                 } elseif ($operation === 'delete') {
                     // Books with any linked business data cannot be deleted.
+                    if (!empty($book['archived_at'])) {
+                        throw new DomainException('Restore this book before deleting it.');
+                    }
                     if (khBookHasStoredData($bookId)) {
-                        throw new DomainException('This book contains records and cannot be deleted. You can edit its details instead.');
+                        throw new DomainException('This book contains records and cannot be deleted. Archive it from the business home page.');
                     }
                     prepared_statements('DELETE FROM cashbook_book_users WHERE book_id=?', 'i', [$bookId]);
                     prepared_statements('DELETE FROM cashbook_books WHERE id=? AND business_id=?', 'ii', [$bookId, $businessId]);
@@ -271,7 +285,7 @@
                     $purchaseAllowed = $editingPurchase
                         ? (khCan('purchases.edit', $purchaseBookId) || khCan('transactions.edit', $purchaseBookId))
                         : (khCan('purchases.create', $purchaseBookId) || khCan('transactions.create', $purchaseBookId));
-                    if (!$purchaseAllowed) { http_response_code(403); exit('Purchase save denied for this book.'); }
+                    if (!$purchaseAllowed) { khPurchaseRespond(['success'=>false,'message'=>'Purchase save denied for this book.'],403); }
                 }
                 $newForms = ['newCashinSave','newCashoutSave'];
                 $editForms = ['editCashinSave','editCashoutSave'];
@@ -449,7 +463,7 @@
                                                     <label for="name">NAME:</label>
                                                 </div>
                                                 <div class="col p-2">
-                                                    <input type="text" name="name" id="name" class="form-control">
+                                                    <input type="text" name="name" id="name" class="form-control" required>
                                                 </div>
                                             </div>
                                             <div class="row mx-1">
@@ -477,8 +491,8 @@
                                                     $res = prepared_statements($sql,'i',[$bkid]);
                                                 ?>
                                                 <div class="col p-2">
-                                                    <select name="route_id" id="route_id" class="form-control search-select" required>
-                                                        <option value="" selected disabled>Select</option>
+                                                    <select name="route_id" id="route_id" class="form-control search-select">
+                                                        <option value="" selected>No route assigned</option>
                                                         <?php while($rw = $res->fetch_assoc()):?>
                                                             <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
                                                         <?php endwhile;?>
@@ -494,8 +508,8 @@
                                                     $res = prepared_statements($sql,'i',[$bkid]);
                                                 ?>
                                                 <div class="col p-2">
-                                                    <select name="route_manager_id" id="route_manager_id" class="form-control search-select" required>
-                                                        <option value="" selected disabled>Select</option>
+                                                    <select name="route_manager_id" id="route_manager_id" class="form-control search-select">
+                                                        <option value="" selected>No manager assigned</option>
                                                         <?php while($rw = $res->fetch_assoc()):?>
                                                             <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
                                                         <?php endwhile;?>
@@ -802,15 +816,16 @@
                                                         <label for="customer_id">CUSTOMER:</label>
                                                     </div>
                                                     <?php
-                                                        $sql = "SELECT * FROM cashbook_customers WHERE book_id = ? ORDER BY name ASC";
+                                                        $sql = "SELECT p.*, (SELECT CASE WHEN COUNT(*)=1 THEN MAX(b.balance) ELSE NULL END FROM cashbook_customer_balances b WHERE b.customer_id=p.id AND b.book_id=p.book_id) AS kh_balance FROM cashbook_customers p WHERE p.book_id = ? ORDER BY name ASC";
                                                         $res = prepared_statements($sql,'i',[$bkid]);
                                                     ?>
                                                     <div class="col p-2">
-                                                        <select name="customer_id" id="customer_id" class="form-control search-select">
+                                                        <?php $khRows=[]; $khArchived=[]; while($rw=$res->fetch_assoc()){ if($rw['archived_at']!==null){ $khArchived[]=['id'=>(int)$rw['id'],'label'=>$rw['name'].' (Archived) — balance: '.($rw['kh_balance']===null?'unverified':number_format((float)$rw['kh_balance'],2))]; } else $khRows[]=$rw; } ?>
+                                                        <select data-kh-archived="<?=htmlspecialchars(json_encode($khArchived, JSON_INVALID_UTF8_SUBSTITUTE),ENT_QUOTES,'UTF-8');?>" name="customer_id" id="customer_id" class="form-control search-select">
                                                             <option value="" disabled selected>Select</option>
-                                                            <?php while($rw = $res->fetch_assoc()):?>
-                                                                <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
-                                                            <?php endwhile;?>
+                                                            <?php foreach($khRows as $rw):?>
+                                                                <option value="<?=$rw['id'];?>"><?=htmlspecialchars($rw['name'],ENT_QUOTES,'UTF-8');?></option>
+                                                            <?php endforeach;?>
                                                         </select>
                                                     </div>
                                                 </div>
@@ -820,7 +835,7 @@
                                                             <label for="creditor_id">CREDITOR:</label>
                                                         </div>
                                                         <?php
-                                                            $sql = "SELECT * FROM cashbook_creditors WHERE book_id = ?  ORDER BY name ASC";
+                                                            $sql = "SELECT * FROM cashbook_creditors WHERE book_id = ? AND archived_at IS NULL  ORDER BY name ASC";
                                                             $res = prepared_statements($sql,'i',[$bkid]);
                                                         ?>
                                                         <div class="col p-2">
@@ -966,7 +981,7 @@
                                                     <label for="customer_id">CUSTOMER:</label>
                                                 </div>
                                                 <?php
-                                                    $sql = "SELECT * FROM cashbook_customers WHERE book_id = ?  ORDER BY name ASC";
+                                                    $sql = "SELECT * FROM cashbook_customers WHERE book_id = ? AND archived_at IS NULL  ORDER BY name ASC";
                                                     $res = prepared_statements($sql,'i',[$bkid]);
                                                 ?>
                                                 <div class="col p-2">
@@ -1021,15 +1036,16 @@
                                                     <label for="creditor_id">CREDITOR:</label>
                                                 </div>
                                                 <?php
-                                                    $sql = "SELECT * FROM cashbook_creditors WHERE book_id = ?  ORDER BY name ASC";
+                                                    $sql = "SELECT p.*, (SELECT CASE WHEN COUNT(*)=1 THEN MAX(b.balance) ELSE NULL END FROM cashbook_creditor_balances b WHERE b.creditor_id=p.id AND b.book_id=p.book_id) AS kh_balance FROM cashbook_creditors p WHERE p.book_id = ?  ORDER BY name ASC";
                                                     $res = prepared_statements($sql,'i',[$bkid]);
                                                 ?>
                                                 <div class="col p-2">
-                                                    <select name="creditor_id" id="creditor_id" class="form-control">
-                                                        <option hidden>Select</option>
-                                                        <?php while($rw = $res->fetch_assoc()):?>
-                                                            <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
-                                                        <?php endwhile;?>
+                                                    <?php $khRows=[]; $khArchived=[]; while($rw=$res->fetch_assoc()){ if($rw['archived_at']!==null){ $khArchived[]=['id'=>(int)$rw['id'],'label'=>$rw['name'].' (Archived) — balance: '.($rw['kh_balance']===null?'unverified':number_format((float)$rw['kh_balance'],2))]; } else $khRows[]=$rw; } ?>
+                                                        <select data-kh-archived="<?=htmlspecialchars(json_encode($khArchived, JSON_INVALID_UTF8_SUBSTITUTE),ENT_QUOTES,'UTF-8');?>" name="creditor_id" id="creditor_id" class="form-control" disabled>
+                                                        <option value="" selected disabled>Select</option>
+                                                        <?php foreach($khRows as $rw):?>
+                                                            <option value="<?=$rw['id'];?>"><?=htmlspecialchars($rw['name'],ENT_QUOTES,'UTF-8');?></option>
+                                                        <?php endforeach;?>
                                                     </select>
                                                 </div>
                                             </div>
@@ -1091,7 +1107,7 @@
                                                     <label for="customer_id">CUSTOMER:</label>
                                                 </div>
                                                 <?php
-                                                    $sqlc = "SELECT * FROM cashbook_customers WHERE book_id = ? ORDER BY name asc";
+                                                    $sqlc = "SELECT * FROM cashbook_customers WHERE book_id = ? AND archived_at IS NULL ORDER BY name asc";
                                                     $ress = prepared_statements($sqlc,'i',[$book->id]);
                                                 ?>
                                                 <div class="col p-2">
@@ -1417,14 +1433,14 @@
                                                             <label for="creditor_id">CREDITOR:</label>
                                                         </div>
                                                         <?php
-                                                            $sql = "SELECT * FROM cashbook_creditors WHERE book_id = ?  ORDER BY name ASC";
-                                                            $res = prepared_statements($sql,'i',[$bkid]);
+                                                            $sql = "SELECT * FROM cashbook_creditors WHERE book_id = ? AND (archived_at IS NULL OR id=?)  ORDER BY name ASC";
+                                                            $res = prepared_statements($sql,'ii',[$bkid,(int)($purchaseEdit['creditor_id']??0)]);
                                                         ?>
                                                         <div class="col p-2">
                                                             <select name="creditor_id" id="creditor_id" class="form-control">
                                                                 <option hidden>Select</option>
                                                                 <?php while($rw = $res->fetch_assoc()):?>
-                                                                    <option value="<?=$rw['id'];?>" <?=($purchaseEdit && (int)$purchaseEdit['creditor_id']===(int)$rw['id'])?'selected':'';?>><?=$rw['name'];?></option>
+                                                                    <option value="<?=$rw['id'];?>" <?=($purchaseEdit && (int)$purchaseEdit['creditor_id']===(int)$rw['id'])?'selected':'';?>><?=htmlspecialchars($rw['name'].($rw['archived_at']!==null?' (Archived — restore before editing)':''),ENT_QUOTES,'UTF-8');?></option>
                                                                 <?php endwhile;?>
                                                             </select>
                                                         </div>
@@ -1651,41 +1667,49 @@
                             }
                             break;
                         case 'newCustomerSave':
-                            $book_id = request('book_id');
-                            $name = request('name');
-                            $address = request('address');
-                            $contact = request('contact');
-                            $route_id = request('route_id');
-                            $manager = request('route_manager_id');
-                            $user_id = auth()->id;
-                            $customer_id = request('customer_id') ?? "";
-
-                                // save the content                                
-                                if(!empty($customer_id))
-                                {
-                                    $sql = "UPDATE cashbook_customers SET name = ?,address=?,contact = ?,book_id = ?,route_id = ?,route_manager_id = ?,user_id = ? WHERE id = ?";
-                                    $res = prepared_statements($sql,'sssiiiii',[$name,$address,$contact,$book_id,$route_id,$manager,$user_id,$customer_id]);
-                                }else{
-                                    $sql = "INSERT INTO cashbook_customers SET name = ?,address=?,contact = ?,book_id = ?,route_id = ?,route_manager_id = ?,user_id = ?";
-                                    $res = prepared_statements($sql,'sssiiii',[$name,$address,$contact,$book_id,$route_id,$manager,$user_id]);
-                                    $customer_id = $server->insert_id;
+                            $book_id = (int)request('book_id');
+                            khRequirePermission('customers.view', $book_id);
+                            $name = trim((string)request('name'));
+                            $address = (string)request('address');
+                            $contact = (string)request('contact');
+                            $route_id = (int)request('route_id') ?: null;
+                            $manager = (int)request('route_manager_id') ?: null;
+                            $user_id = (int)auth()->id;
+                            $customer_id = (int)request('customer_id');
+                            try {
+                                $server->begin_transaction();
+                                if ($name === '' || mb_strlen($name) > 255) throw new DomainException('Enter a valid customer name.');
+                                foreach (['cashbook_routes'=>$route_id, 'cashbook_route_managers'=>$manager] as $table=>$id) {
+                                    if ($id !== null && !prepared_statements("SELECT id FROM `$table` WHERE id=? AND book_id=? FOR UPDATE", 'ii', [$id,$book_id])->num_rows) throw new DomainException('Selected route or manager does not belong to this book.');
                                 }
-
-                                // update creditor balance
-
-
-                                if($res) // prevent duplicate entries
-                                {
-                                    $route = "INSERT INTO cashbook_customer_route (customer_id, route_id)
-                                                SELECT ?, ?
-                                                WHERE NOT EXISTS (
-                                                    SELECT 1
-                                                    FROM cashbook_customer_route
-                                                    WHERE customer_id = ?
-                                                    AND route_id = ?
-                                                )";
-                                    prepared_statements($route,'iiii',[$customer_id, $route_id, $customer_id, $route_id]);
+                                khFhLockPeriodBook($book_id);
+                                if ($customer_id > 0) {
+                                     khPartyActiveCheck('customers',$book_id,$customer_id);
+                                     $previous = prepared_statements('SELECT id,route_id FROM cashbook_customers WHERE id=? AND book_id=? FOR UPDATE','ii',[$customer_id,$book_id])->fetch_assoc();
+                                    if (!$previous) throw new DomainException('Customer not found in this book.');
+                                    prepared_statements('UPDATE cashbook_customers SET name=?,address=?,contact=?,route_id=?,route_manager_id=?,user_id=? WHERE id=? AND book_id=?','sssiiiii',[$name,$address,$contact,$route_id,$manager,$user_id,$customer_id,$book_id]);
+                                } else {
+                                    $customer_id = prepared_statements('INSERT INTO cashbook_customers SET name=?,address=?,contact=?,book_id=?,route_id=?,route_manager_id=?,user_id=?','sssiiii',[$name,$address,$contact,$book_id,$route_id,$manager,$user_id]);
+                                    if ((int)$customer_id <= 0) throw new RuntimeException('Customer creation failed.');
                                 }
+                                // The form selects a single route. Preserve other existing valid assignments,
+                                // but remove the former primary assignment when changed or cleared.
+                                if (!empty($previous['route_id']) && (int)$previous['route_id'] !== $route_id) {
+                                    prepared_statements('DELETE FROM cashbook_customer_route WHERE customer_id=? AND route_id=?','ii',[$customer_id,(int)$previous['route_id']]);
+                                }
+                                prepared_statements('DELETE FROM cashbook_customer_route WHERE customer_id=? AND route_id=0','i',[$customer_id]);
+                                if ($route_id !== null) {
+                                    prepared_statements('INSERT INTO cashbook_customer_route (customer_id,route_id) SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM cashbook_customer_route WHERE customer_id=? AND route_id=?)','iiii',[$customer_id,$route_id,$customer_id,$route_id]);
+                                }
+                                $server->commit();
+                                $_SESSION['success']='Customer saved successfully.';
+                            } catch (Throwable $e) {
+                                $server->rollback();
+                                error_log('Customer save: '.$e->getMessage());
+                                $_SESSION['error']=$e instanceof DomainException ? $e->getMessage() : 'Unable to save customer.';
+                                http_response_code(422);
+                                echo $_SESSION['error'];
+                            }
                             break;
                         case 'newCreditorSave':
                                 $book_id = request('book_id');
@@ -1697,7 +1721,13 @@
                                 $bbf = request('credit_balance') ?? 0;
                                 $balance = $bbf;
 
-                                // save the content                                
+                                khRequirePermission('creditors.view',(int)$book_id);
+                                if (!empty($creditor_id)) {
+                                    if (!hasRole(['owner','partner','superadministrator'])) { http_response_code(403); exit('Access denied.'); }
+                                    $existing=prepared_statements('SELECT id FROM cashbook_creditors WHERE id=? AND book_id=? AND archived_at IS NULL','ii',[(int)$creditor_id,(int)$book_id]);
+                                    if (!$existing->num_rows) { http_response_code(422); exit('Creditor not found or archived.'); }
+                                    $balance=0; // existing balances must not be overwritten by profile edits
+                                }
                                 if(!empty($creditor_id))
                                 {
                                     $sql = "UPDATE cashbook_creditors SET name = ?,address=?,contact = ?,book_id = ?, user_id = ? WHERE id = ?";
@@ -1718,8 +1748,8 @@
                                         $date = date('Y-m-d');
                                         saveCreditorBalance($creditor_id,$balance,$date);
                                     }else{ // insert initial creditor transaction in the ledger
-                                        $stmt = "INSERT INTO  cashbook_creditor_ledger SET creditor_id = ?, credit_amount = ?, details = ?,book_id = ?,created_at=?,user_id=?,balance = ?";
-                                        prepared_statements($stmt,'idsisid',[$creditor_id,$credit,$details,$book_id,$date,$user_id,$balance]);
+                                        $stmt = "INSERT INTO cashbook_creditor_ledger SET type = ?, item_id = 0, creditor_id = ?, credit_amount = ?, details = ?,book_id = ?,created_at=?,user_id=?,balance = ?";
+                                        prepared_statements($stmt,'sidsisid',['opening_balance',$creditor_id,$balance,'Opening creditor balance',$book_id,$date,$user_id,$balance]);
                                         
                                         $date = date('Y-m-d');
                                         saveCreditorBalance($creditor_id,$balance,$date);  
@@ -1822,6 +1852,9 @@
                                 }
 
                                 mysqli_begin_transaction($server);
+                                khFhAssertOpenPeriod($book_id,$date);
+                                khPartyActiveCheck('customers',$book_id,$customer_id,$type==='payment');
+                                khPartyActiveCheck('creditors',$book_id,$creditor_id,$type==='creditorPayment');
 
                                 if($customer_id > 0){
                                     $check = prepared_statements('SELECT id FROM cashbook_customers WHERE id = ? AND book_id = ?','ii',[$customer_id,$book_id]);
@@ -1867,10 +1900,11 @@
                                 }
 
                                 // Credit sales are receivables, not cash receipts.
-                                $sql = "INSERT INTO cashbook_transactions SET credit_amount = ?,debit_amount = ?,book_id = ?,details = ?,category_id = ?,paymode_id = NULLIF(?,0),created_at = ?,user_id = ?,type = ?,customer_id = NULLIF(?,0),item_id = NULLIF(?,0),quantity = ?,invoice_id = NULLIF(?,0),creditor_id = NULLIF(?,0)";
-                                $res = prepared_statements($sql,'ddisiisisiidii',[$credit,$debit,$book_id,$details,$category_id,$payment_mode,$date,$user_id,$type,$customer_id,$item_id,$qty,$invoice_id,$creditor_id]);
+                                $storedRate = khSaleStoredRate($type, $amount, $qty);
+                                $sql = "INSERT INTO cashbook_transactions SET credit_amount = ?,debit_amount = ?,book_id = ?,details = ?,category_id = ?,paymode_id = NULLIF(?,0),created_at = ?,user_id = ?,type = ?,customer_id = NULLIF(?,0),item_id = NULLIF(?,0),quantity = ?,invoice_id = NULLIF(?,0),creditor_id = NULLIF(?,0),rate = ?";
+                                $res = prepared_statements($sql,'ddisiisisiidiii',[$credit,$debit,$book_id,$details,$category_id,$payment_mode,$date,$user_id,$type,$customer_id,$item_id,$qty,$invoice_id,$creditor_id,$storedRate]);
                                 if($res === false) throw new Exception('Failed to save main transaction');
-                                $trans_id = (int)mysqli_insert_id($server);
+                                $trans_id = (int)$res;
                                 if($trans_id <= 0) throw new Exception('Could not obtain transaction ID');
 
                                 if($invoice_id > 0){
@@ -1881,13 +1915,17 @@
                                 }
 
                                 if($credit > 0){
-                                    $sql = "INSERT INTO cashbook_cashins SET type = ?,customer_id = NULLIF(?,0),amount = ?,category_id = ?,details = ?,book_id = ?,paymode_id = ?,transaction_id = ?,created_at = ?,user_id = ?,item_id = NULLIF(?,0),quantity = ?,creditor_id = NULLIF(?,0)";
-                                    $res = prepared_statements($sql,'sidisiiisiidi',[$type,$customer_id,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$creditor_id]);
+                                    $sql = "INSERT INTO cashbook_cashins SET type = ?,customer_id = NULLIF(?,0),amount = ?,category_id = ?,details = ?,book_id = ?,paymode_id = ?,transaction_id = ?,created_at = ?,user_id = ?,item_id = NULLIF(?,0),quantity = ?,creditor_id = NULLIF(?,0),rate = ?";
+                                    $res = prepared_statements($sql,'sidisiiisiidii',[$type,$customer_id,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$creditor_id,$storedRate]);
                                     if($res === false) throw new Exception('Failed to save cash-in');
                                 }
 
                                 if($item_id > 0 && $qty > 0 && in_array($type,['cash_sale','credit_sale'],true)){
                                     $syncSaleStock($book_id,$trans_id,$item_id,$qty,$user_id);
+                                    // Phase 5K.2: value only the NEW stock issue; never invent costs
+                                    // from historical test stock. This runs inside the sale transaction.
+                                    require_once __DIR__.'/../../financial_health/includes/new_sale_cost.php';
+                                    khFhValueNewSaleStock($book_id,$trans_id,$item_id,$qty);
                                 }
                                 
                                 // error_log("CUSTOMER LEDGER DEBUG: transaction={$trans_id}, customer={$customer_id}, type={$type}, credit={$creditable}, debit={$debit}");
@@ -1996,10 +2034,18 @@
 
                                     $updateStage = 'load original transaction';
                                     // 3. Lock the original transaction and preserve its original time of day.
+                                    $scope = $one('SELECT book_id FROM cashbook_transactions WHERE id=?','i',[$transactionId]);
+                                    if (!$scope) throw new DomainException('Transaction not found');
+                                    khFhLockPeriodBook((int)$scope['book_id']);
                                     $old = $one('SELECT * FROM cashbook_transactions WHERE id=? FOR UPDATE', 'i', [$transactionId]);
                                     // Phase 5E: retire old draft before applying edited cashbook values.
                                     require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
-                                    if (!$old) throw new RuntimeException('Transaction to edit was not found');
+                                    if (!$old || (int)$old['book_id'] !== (int)$scope['book_id']) throw new RuntimeException('Transaction to edit was not found');
+                                    khFhAssertOpenPeriod((int)$old['book_id'],(string)$old['created_at']);
+                                    require_once __DIR__.'/../../financial_health/includes/inventory_reconcile.php';
+                                    $revisionItem=khFhStockRevisionItem((int)$old['book_id'],$transactionId);
+                                    if($revisionItem && ($itemId!==$revisionItem || $type!==$old['type'] || $quantity<=0 || $invoiceId>0)) throw new DomainException('Retain original sale type and item; invoice changes require separate review');
+                                    if(!$revisionItem && in_array($type,['cash_sale','credit_sale'],true) && $itemId>0 && prepared_statements('SELECT id FROM cashbook_inventory_cost_ledger WHERE book_id=? AND item_id=? LIMIT 1','ii',[(int)$old['book_id'],$itemId])->num_rows) throw new DomainException('New stock linkage requires separate review');
                                     khFhRetireDraftForSource((int)$old['book_id'], $transactionId, $userId, 'edit');
 
                                     if (!$old) {
@@ -2035,7 +2081,10 @@
                                         ? $dateOnly . ' ' . $originalTime
                                         : $parsedDate->format('Y-m-d H:i:s');
 
+                                    khFhAssertOpenPeriod($bookId,$transactionDate);
                                     $updateStage = 'validate related records';
+                                    khPartyActiveCheck('customers',$bookId,$customerId,false);
+                                    khPartyActiveCheck('creditors',$bookId,$creditorId,false);
                                     // 4. Validate linked records belong to the original business book.
                                     if ($customerId > 0 && !$one('SELECT id FROM cashbook_customers WHERE id=? AND book_id=?', 'ii', [$customerId, $bookId])) {
                                         throw new RuntimeException('Customer does not belong to this book.');
@@ -2107,17 +2156,37 @@
                                         [$type, $credit, $debit, $details, $categoryId, $paymentMode, $transactionDate, $userId, $customerId, $creditorId, $itemId, $quantity, $invoiceId, $transactionId, $bookId]
                                     );
 
+                                    $storedRate = khSaleStoredRate($type, $amount, $quantity);
+                                    $run('UPDATE cashbook_transactions SET rate=? WHERE id=? AND book_id=?', 'iii', [$storedRate, $transactionId, $bookId]);
+
                                     $updateStage = 'synchronize cash-in receipt';
                                     // 8. Synchronize cash receipts (credit sales have no cash receipt).
                                     $run('DELETE FROM cashbook_cashins WHERE transaction_id=? AND book_id=?', 'ii', [$transactionId, $bookId]);
                                     if ($credit > 0) {
                                         $run(
-                                            'INSERT INTO cashbook_cashins (type,customer_id,amount,category_id,details,book_id,paymode_id,transaction_id,created_at,user_id,item_id,quantity,creditor_id) VALUES (?,NULLIF(?,0),?,?,?,?,?,?,?, ?,NULLIF(?,0),?,NULLIF(?,0))',
-                                            'sidisiiisiidi',
-                                            [$type, $customerId, $amount, $categoryId, $details, $bookId, $paymentMode, $transactionId, $transactionDate, $userId, $itemId, $quantity, $creditorId]
+                                            'INSERT INTO cashbook_cashins (type,customer_id,amount,category_id,details,book_id,paymode_id,transaction_id,created_at,user_id,item_id,quantity,creditor_id,rate) VALUES (?,NULLIF(?,0),?,?,?,?,?,?,?, ?,NULLIF(?,0),?,NULLIF(?,0),?)',
+                                            'sidisiiisiidii',
+                                            [$type, $customerId, $amount, $categoryId, $details, $bookId, $paymentMode, $transactionId, $transactionDate, $userId, $itemId, $quantity, $creditorId, $storedRate]
                                         );
                                     }
 
+                                    // Preserve verified stock movements on non-stock sale edits.
+                                    $preserveSaleStock = $revisionItem > 0
+                                        && in_array($type, ['cash_sale','credit_sale'], true)
+                                        && $type === $oldType && $itemId === (int)$old['item_id']
+                                        && (float)$quantity === (float)$old['quantity']
+                                        && $transactionDate === (string)$old['created_at'];
+                                    $partialSaleRevision = $revisionItem > 0
+                                        && in_array($type,['cash_sale','credit_sale'],true)
+                                        && $type === $oldType && $itemId === (int)$old['item_id']
+                                        && $transactionDate === (string)$old['created_at']
+                                        && (float)$quantity !== (float)$old['quantity'];
+                                    if ($partialSaleRevision) {
+                                        $run("UPDATE cashbook_stocks SET quantity_out=? WHERE book_id=? AND item_id=? AND reference=? AND transaction_type='stock_out'",'diis',[$quantity,$bookId,$itemId,(string)$transactionId]);
+                                    } elseif ($preserveSaleStock) {
+                                        require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
+                                        khFhVerifiedMovementCost($bookId,$transactionId,$itemId,(float)$quantity,'stock_out');
+                                    } else {
                                     $updateStage = 'reconcile stock';
                                     // 9. Reconcile sale stock within this SAME transaction (no independent commits).
                                     $saleItem = in_array($type, ['cash_sale', 'credit_sale'], true) ? $itemId : 0;
@@ -2152,6 +2221,9 @@
                                             ? round((float) $first['balance'] - (float) $first['quantity_in'] + (float) $first['quantity_out'], 2)
                                             : round((float) getItemStockBalance($stockItemId), 2);
                                     }
+                                    if($revisionItem) {
+                                        $run("UPDATE cashbook_stocks SET quantity_out=? WHERE book_id=? AND reference=? AND transaction_type='stock_out'",'dis',[$saleQuantity,$bookId,(string)$transactionId]);
+                                    } else {
                                     $run(
                                         "DELETE FROM cashbook_stocks WHERE book_id=? AND reference=? AND transaction_type='stock_out'",
                                         'ii', [$bookId, $transactionId]
@@ -2161,6 +2233,7 @@
                                             "INSERT INTO cashbook_stocks (item_id,book_id,transaction_type,quantity_in,quantity_out,balance,reference,user_id) VALUES (?,?,'stock_out',0,?,0,?,?)",
                                             'iidii', [$saleItem, $bookId, $saleQuantity, $transactionId, $userId]
                                         );
+                                    }
                                     }
                                     foreach ($itemIds as $stockItemId) {
                                         $runningStock = $openingBalances[$stockItemId];
@@ -2177,6 +2250,8 @@
                                         if (updateStockItemBalance($stockItemId, $runningStock) === false) {
                                             throw new RuntimeException('Failed to update stock balance for item ' . $stockItemId);
                                         }
+                                    }
+
                                     }
 
                                     $updateStage = 'synchronize customer ledger';
@@ -2224,7 +2299,7 @@
                                     if ($oldCreditor > 0 && $oldCreditor !== $creditorId) {
                                         $run('DELETE FROM cashbook_creditor_ledger WHERE transaction_id=? AND creditor_id=?', 'ii', [$transactionId, $oldCreditor]);
                                         $updateStage = 'recalculateCreditorLedger()';
-                                        if (recalculateCreditorLedger($oldCreditor) === false) {
+                                        if (recalculateCreditorLedger($oldCreditor, $bookId) === false) {
                                             throw new RuntimeException('Could not rebuild previous creditor ledger.');
                                         }
                                     }
@@ -2238,13 +2313,17 @@
                                             'sii', [$transactionDate, $transactionId, $creditorId]
                                         );
                                         $updateStage = 'recalculateCreditorLedger()';
-                                        if (recalculateCreditorLedger($creditorId) === false) {
+                                        if (recalculateCreditorLedger($creditorId, $bookId) === false) {
                                             throw new RuntimeException('Could not rebuild creditor ledger.');
                                         }
                                     }
 
                                     $updateStage = 'refresh accounting draft';
-                                    khFhRefreshDraftAfterEdit((int)$old['book_id'], $transactionId, $userId);
+                                    if ($preserveSaleStock) {
+                                        $replacement = khFhRefreshDraftAfterEdit($bookId,$transactionId,$userId);
+                                        if (!$replacement) throw new DomainException('Verified replacement sales draft could not be created');
+                                    } elseif($revisionItem) khFhSyncRevisedStock($bookId,$revisionItem,$userId,$partialSaleRevision?$transactionId:0);
+                                    else khFhRefreshDraftAfterEdit((int)$old['book_id'], $transactionId, $userId);
                                     $updateStage = 'commit transaction';
                                     mysqli_commit($server);
                                     $transactionStarted = false;
@@ -2290,6 +2369,9 @@
                                     throw new RuntimeException('Creditor payment requires a creditor.');
                                 }
                                 mysqli_begin_transaction($server);
+                                khFhAssertOpenPeriod($book_id,$date);
+                                khPartyActiveCheck('customers',$book_id,$customer_id,$type==='payment');
+                                khPartyActiveCheck('creditors',$book_id,$creditor_id,$type==='creditorPayment');
                                 $sql = "INSERT INTO cashbook_transactions SET item_id = NULLIF(?,0), quantity = ?, rate=?, debit_amount = ?,book_id = ?, details = ?,category_id=?,paymode_id = NULLIF(?,0),created_at = ?,user_id=?,type=?,customer_id=NULLIF(?,0),creditor_id=NULLIF(?,0)";
                                 $trans_id = (int) prepared_statements($sql,'idddisiisisii',[$item_id,$qty,$purchase_rate,$amount,$book_id,$details,$category_id,$payment_mode,$date,$user_id,$type,$customer_id,$creditor_id]);
                                 if ($trans_id <= 0) throw new RuntimeException('Cash-out transaction insert failed.');
@@ -2308,8 +2390,12 @@
                                         throw new RuntimeException('Creditor ledger update failed.');
                                     }
                                 }
-                                $stmt = "INSERT INTO cashbook_cashouts SET item_id = NULLIF(?,0), type=?,quantity=?,rate=?,amount = ?, category_id = ?, details = ?,book_id = ?,transaction_id = ?,paymode_id = ?,created_at = ?,user_id=?";
-                                prepared_statements($stmt,'isdddisiiisi',[$item_id,$type,$qty,$purchase_rate,$amount,$category_id,$details,$book_id,$trans_id,$payment_mode,$date,$user_id]);
+                                $stmt = "INSERT INTO cashbook_cashouts SET item_id = NULLIF(?,0), type=?,quantity=?,rate=?,amount = ?, category_id = ?, details = ?,book_id = ?,transaction_id = ?,paymode_id = ?,created_at = ?,user_id=?,creditor_id=NULLIF(?,0)";
+                                prepared_statements($stmt,'isdddisiiisii',[$item_id,$type,$qty,$purchase_rate,$amount,$category_id,$details,$book_id,$trans_id,$payment_mode,$date,$user_id,$creditor_id]);
+                                if ($type === 'creditorPayment') {
+                                    recalculateCreditorLedger($creditor_id, $book_id);
+                                    khVerifyCreditorPaymentReferences($book_id, $trans_id);
+                                }
                                 require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
                                 khFhDraftNewCashout($book_id,$trans_id,$user_id);
                                 mysqli_commit($server);
@@ -2362,9 +2448,16 @@
                             mysqli_begin_transaction($server);
                             $cashoutTransactionStarted = true;
                             require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
-                            $fhOriginal = prepared_statements('SELECT book_id FROM cashbook_transactions WHERE id=? FOR UPDATE','i',[$transid])->fetch_assoc();
+                            $scope = prepared_statements('SELECT book_id FROM cashbook_transactions WHERE id=?','i',[$transid])->fetch_assoc();
+                            if (!$scope) throw new DomainException('Transaction not found');
+                            khFhLockPeriodBook((int)$scope['book_id']);
+                            $fhOriginal = prepared_statements('SELECT book_id,created_at FROM cashbook_transactions WHERE id=? FOR UPDATE','i',[$transid])->fetch_assoc();
                             if (!$fhOriginal) throw new RuntimeException('Cash-out transaction not found');
                             $fhBookId = (int)$fhOriginal['book_id'];
+                            if ($fhBookId !== (int)$scope['book_id']) throw new DomainException('Transaction book changed');
+                            khFhAssertOpenPeriod($fhBookId,(string)$fhOriginal['created_at']);
+                            require_once __DIR__.'/../../financial_health/includes/inventory_reconcile.php';
+                            khFhGuardStockRevision($fhBookId, $transid);
                             khFhRetireDraftForSource($fhBookId, $transid, (int)$user_id, 'edit');
 
 
@@ -2411,6 +2504,7 @@
                             $date = $parsedDate->format('Y-m-d') . ' ' .
                                 ($dateOnly ? $originalTime : $parsedDate->format('H:i:s'));
 
+                            khFhAssertOpenPeriod($book_id,$date);
                             // Validate bindings before passing them to the project's SQL helper.
                             $cashoutQuery = function ($sql, $types, $values) {
                                 $placeholderCount = substr_count($sql, '?');
@@ -2492,6 +2586,8 @@
                                 ? (int) $suplier_id
                                 : 0;
 
+                            khPartyActiveCheck('customers',$fhBookId,(int)$customer_id);
+                            khPartyActiveCheck('creditors',$fhBookId,(int)$creditor_id);
                             trackTransactionEdits($transid, 'edit');
 
                             $sql = "UPDATE cashbook_transactions SET
@@ -2715,7 +2811,7 @@
                                     ]
                                 );
 
-                                recalculateCreditorLedger($creditor_id);
+                                recalculateCreditorLedger($creditor_id, $book_id);
                             }
 
                             elseif(
@@ -2765,8 +2861,8 @@
                                     ]
                                 );
 
-                                recalculateCreditorLedger($old_creditor_id);
-                                recalculateCreditorLedger($creditor_id);
+                                recalculateCreditorLedger($old_creditor_id, $book_id);
+                                recalculateCreditorLedger($creditor_id, $book_id);
                             }
 
                             elseif(
@@ -2817,7 +2913,7 @@
                                     ]
                                 );
 
-                                recalculateCreditorLedger($creditor_id);
+                                recalculateCreditorLedger($creditor_id, $book_id);
                             }
 
                             elseif(
@@ -2841,7 +2937,7 @@
                                     [$transid]
                                 );
 
-                                recalculateCreditorLedger($old_creditor_id);
+                                recalculateCreditorLedger($old_creditor_id, $book_id);
                             }
 
                             $stmt = "
@@ -2856,14 +2952,15 @@
                                     details = ?,
                                     paymode_id = ?,
                                     created_at = ?,
-                                    user_id = ?
+                                    user_id = ?,
+                                    creditor_id = NULLIF(?,0)
 
-                                WHERE transaction_id = ?
+                                WHERE transaction_id = ? AND book_id = ?
                             ";
 
                             $cashoutQuery(
                                 $stmt,
-                                'isdddisisii',
+                                'isdddisisiiii',
                                 [
                                     $item_id,
                                     $type,
@@ -2875,9 +2972,14 @@
                                     $payment_mode,
                                     $date,
                                     $user_id,
-                                    $transid
+                                    $creditor_id,
+                                    $transid,
+                                    $book_id
                                 ]
                             );
+                            if ($type === 'creditorPayment') {
+                                khVerifyCreditorPaymentReferences($book_id, $transid);
+                            }
 
                             khFhRefreshDraftAfterEdit($fhBookId, $transid, (int)$user_id);
                             mysqli_commit($server);
@@ -2906,6 +3008,8 @@
                         if (!$customerCheck || !$customerCheck->num_rows) throw new RuntimeException('Invalid customer for this book.');
                         if (!DateTime::createFromFormat('!Y-m-d', $invoice_date)) throw new RuntimeException('Invalid invoice date.');
                         $server->begin_transaction();
+                        khFhLockPeriodBook($book_id);
+                        khPartyActiveCheck('customers',$book_id,$customer_id);
                         $invoice_id = prepared_statements(
                             'INSERT INTO cashbook_invoices (customer_id,book_id,user_id,invoice_date) VALUES (?,?,?,?)',
                             'iiis', [$customer_id,$book_id,$user_id,$invoice_date]
@@ -2973,6 +3077,8 @@
 
                             try {
 
+                                khFhLockPeriodBook($book_id);
+                                khPartyActiveCheck('customers',$book_id,$customer_id);
                                 // Lock invoice to prevent concurrent changes.
                                 $lock = prepared_statements(
                                     "SELECT id FROM cashbook_invoices WHERE id=? AND book_id=? FOR UPDATE",
@@ -3323,6 +3429,12 @@
                                     !in_array($type, ['cash_purchase', 'credit_purchase'], true)) {
                                     throw new DomainException('Invalid purchase details.');
                                 }
+                                if (!is_finite($qty) || !is_finite($rate) || !is_finite($amount)) {
+                                    throw new DomainException('Purchase amounts must be finite numbers.');
+                                }
+                                if ($purchaseId === 0 && $rate <= 0) {
+                                    throw new DomainException('A new inventory purchase requires a positive unit price.');
+                                }
                                 if ($type === 'credit_purchase' && $creditorId <= 0) throw new DomainException('Select a creditor.');
                                 foreach ([['cashbook_items', $itemId], ['cashbook_creditors', $type === 'credit_purchase' ? $creditorId : 0],
                                           ['cashbook_paymodes', $paymodeId]] as [$table, $id]) {
@@ -3332,14 +3444,21 @@
                                 }
                                 mysqli_begin_transaction($server);
                                 $transactionStarted = true;
+                                khFhAssertOpenPeriod($bookId,$rawDate);
+                                if ($type==='credit_purchase') khPartyActiveCheck('creditors',$bookId,$creditorId);
                                 if ($purchaseId > 0) {
                                     $res = prepared_statements(
-                                        'SELECT p.*,t.id AS trans_id,t.type AS transaction_type FROM cashbook_purchases p JOIN cashbook_transactions t ON t.id=p.transaction_id AND t.book_id=p.book_id WHERE p.id=? AND p.book_id=? FOR UPDATE',
+                                        'SELECT p.*,t.id AS trans_id,t.type AS transaction_type,t.created_at AS transaction_date FROM cashbook_purchases p JOIN cashbook_transactions t ON t.id=p.transaction_id AND t.book_id=p.book_id WHERE p.id=? AND p.book_id=? FOR UPDATE',
                                         'ii', [$purchaseId, $bookId]
                                     );
                                     $old = $res->fetch_assoc();
                                     if (!$old) throw new DomainException('Purchase not found in this book.');
                                     $transId = (int)$old['trans_id'];
+                                    khFhAssertOpenPeriod($bookId,(string)$old['transaction_date']);
+                                    khFhAssertOpenPeriod($bookId,(string)$old['created_at']);
+                                    require_once __DIR__.'/../../financial_health/includes/inventory_reconcile.php';
+                                    $revisionItem=khFhStockRevisionItem($bookId,$transId);
+                                    if($revisionItem && ($creditorId !== (int)$old['creditor_id'] && $type==='credit_purchase')) throw new DomainException('Creditor reassignment requires separate review');
                                     // Compare the submitted values against the actual stored purchase.
                                     // Older purchase rows can have an empty `type`; the transaction type is authoritative.
                                     $storedPurchaseType = trim((string)($old['type'] ?? ''));
@@ -3386,8 +3505,8 @@
                                     $ledger = prepared_statements('SELECT id FROM cashbook_creditor_ledger WHERE transaction_id=? AND book_id=? FOR UPDATE', 'ii', [$transId, $bookId]);
                                     if ($ledger->num_rows !== 1) throw new DomainException('Credit purchase ledger needs reconciliation before editing.');
                                     prepared_statements(
-                                        'UPDATE cashbook_creditor_ledger SET creditor_id=?,credit_amount=?,debit_amount=0,details=?,paymode_id=NULLIF(?,0),created_at=?,item_id=?,quantity=? WHERE transaction_id=? AND book_id=?',
-                                        'idsisidii', [$creditorId, $amount, $details, $paymodeId, $date, $itemId, $qty, $transId, $bookId]
+                                        'UPDATE cashbook_creditor_ledger SET type=?,creditor_id=?,credit_amount=?,debit_amount=0,details=?,paymode_id=NULLIF(?,0),created_at=?,item_id=?,quantity=? WHERE transaction_id=? AND book_id=?',
+                                        'sidsisidii', [$type, $creditorId, $amount, $details, $paymodeId, $date, $itemId, $qty, $transId, $bookId]
                                     );
                                     }
                                     // Quantity-only stock changes require an identifiable source stock row.
@@ -3426,19 +3545,21 @@
                                             $running += (float)$row['credit_amount'] - (float)$row['debit_amount'];
                                             prepared_statements('UPDATE cashbook_creditor_ledger SET balance=? WHERE id=? AND book_id=?', 'dii', [$running, (int)$row['id'], $bookId]);
                                         }
-                                        saveCreditorBalance($cid, $running, $date);
+                                        if(saveCreditorBalance($cid, $running, $date)===false) throw new DomainException('Creditor balance save failed');
                                     }
                                     }
                                     // Refresh only after purchase, cash movement and stock are consistent.
                                     // This also enforces source-link uniqueness and balanced draft lines.
-                                    if ($type === 'cash_purchase') {
+                                    if ($revisionItem) {
+                                        khFhSyncRevisedStock($bookId,$revisionItem,(int)$user_id);
+                                    } elseif ($type === 'cash_purchase') {
                                         require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
                                         khFhRefreshDraftAfterEdit($bookId, $transId, (int)$user_id);
                                     }
                                 } else {
                                     $transId = (int)prepared_statements(
-                                        'INSERT INTO cashbook_transactions (item_id,quantity,rate,debit_amount,book_id,details,paymode_id,created_at,user_id,type) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                                        'idddisisis', [$itemId, $qty, $rate, $amount, $bookId, $details, $paymodeId, $date, $user_id, $type]
+                                        'INSERT INTO cashbook_transactions (item_id,quantity,rate,debit_amount,book_id,details,paymode_id,created_at,user_id,type,creditor_id) VALUES (?,?,?,?,?,?,?,?,?,?,NULLIF(?,0))',
+                                        'idddisisisi', [$itemId, $qty, $rate, $amount, $bookId, $details, $paymodeId, $date, $user_id, $type, $type === 'credit_purchase' ? $creditorId : 0]
                                     );
                                     if ($transId <= 0) throw new RuntimeException('Could not create purchase transaction.');
                                     if ($type === 'cash_purchase') {
@@ -3451,24 +3572,32 @@
                                             throw new RuntimeException('Could not update creditor ledger.');
                                         }
                                     }
+                                    prepared_statements('SELECT id FROM cashbook_items WHERE id=? AND book_id=? FOR UPDATE','ii',[$itemId,$bookId]);
                                     if (!stockIn($itemId, $qty, $transId, true)) throw new RuntimeException('Could not save stock-in.');
                                     prepared_statements(
                                         'INSERT INTO cashbook_purchases (transaction_id,item_id,quantity,unit_price,total,book_id,created_at,user_id,creditor_id,type) VALUES (?,?,?,?,?,?,?,?,?,?)',
                                         'iidddisiis', [$transId, $itemId, $qty, $rate, $amount, $bookId, $date, $user_id, $type === 'credit_purchase' ? $creditorId : 0, $type]
                                     );
+                                    // Phase 5K.1: require a single, fully costed stock-in for NEW purchases.
+                                    require_once __DIR__.'/../../financial_health/includes/new_purchase_integrity.php';
+                                    khFhVerifyNewPurchaseStock($bookId, $transId, $itemId, $qty, $amount, $type, $creditorId);
+                                    require_once __DIR__.'/../../financial_health/includes/inventory_cost_ledger.php';
+                                    khFhCaptureInventoryCost($bookId,$itemId,$transId,'stock_in',$qty);
                                     if ($type === 'cash_purchase') {
                                         require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
                                         khFhDraftNewCashout($bookId, $transId, (int)$user_id);
+                                    } else {
+                                        require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
+                                        khFhDraftCreditPurchase($bookId,$transId,(int)$user_id);
                                     }
                                 }
-                                mysqli_commit($server);
+                                if (!mysqli_commit($server)) throw new RuntimeException('Unable to commit purchase.');
                                 $transactionStarted = false;
-                                echo json_encode(['success' => true, 'message' => $purchaseId ? 'Purchase updated.' : 'Purchase saved.']);
+                                khPurchaseRespond(['success'=>true,'message'=>$purchaseId ? 'Purchase updated.' : 'Purchase saved.','transaction_id'=>$transId]);
                             } catch (Throwable $exception) {
                                 if ($transactionStarted) mysqli_rollback($server);
                                 error_log('Purchase save: '.$exception->getMessage());
-                                http_response_code(422);
-                                echo json_encode(['success' => false, 'message' => $exception->getMessage()]);
+                                khPurchaseRespond(['success'=>false,'message'=>$exception instanceof DomainException ? $exception->getMessage() : 'Purchase save failed. Check the server error log.'],422);
                             }
                             exit;
 
@@ -3478,6 +3607,8 @@
                         $type = request('type');
                         $id = request('id');
                         $transaction = transactionFind($id);
+                        // Credit sales are receivables, not cash disbursements.
+                        if ($transaction && $transaction->type === 'credit_sale') $type = 'credit';
                         switch($type)
                         {
                             case 'credit':
@@ -3491,7 +3622,7 @@
                                                 <label for="inamount">AMOUNT:</label>
                                             </div>
                                             <div class="col p-2">
-                                                <input type="text" name="inamount" id="inamount" value="<?=$transaction->credit_amount;?>" class="form-control" required>
+                                                <input type="text" name="inamount" id="inamount" value="<?=htmlspecialchars((string)($transaction->type === 'credit_sale' ? $transaction->debit_amount : $transaction->credit_amount), ENT_QUOTES);?>" class="form-control" required>
                                             </div>
                                         </div>
                                          <div class="row mx-1">
@@ -3628,7 +3759,7 @@
                                                 <label for="created_at">DATE:</label>
                                             </div>
                                             <div class="col p-2">
-                                                <input type="datetime-local" name="created_at" value="<?=$transaction->created_at;?>" id="created_at" class="form-control" required>
+                                                <input type="datetime-local" name="created_at" value="<?=htmlspecialchars(str_replace(' ', 'T', substr((string)$transaction->created_at,0,19)), ENT_QUOTES);?>" id="created_at" class="form-control" required>
                                             </div>
                                         </div>
                                         <div class="roww mx-1">
@@ -3803,11 +3934,13 @@
                     break;
                 
                 case 'DeleteTransaction':
+                    header('Content-Type: application/json; charset=utf-8');
                     $id = (int)request('id');
                     $transaction = transactionFind($id);
                     if(!$transaction){
-                        $response = ['status'=>false,'message'=>'Transaction not found'];
-                        break;
+                        http_response_code(404);
+                        echo json_encode(['status'=>false,'success'=>false,'message'=>'Transaction not found']);
+                        exit;
                     }
 
                     try{
@@ -3816,8 +3949,14 @@
                         $customer_id = (int)($transaction->customer_id ?? 0);
                         $creditor_id = (int)($transaction->creditor_id ?? 0);
                         $book_id = (int)$transaction->book_id;
+                        khFhLockPeriodBook($book_id);
+                        $periodSource = prepared_statements('SELECT created_at FROM cashbook_transactions WHERE id=? AND book_id=? FOR UPDATE','ii',[$id,$book_id])->fetch_assoc();
+                        if (!$periodSource) throw new DomainException('Transaction not found');
+                        khFhAssertOpenPeriod($book_id,(string)$periodSource['created_at']);
 
                         require_once __DIR__.'/../../financial_health/includes/transaction_revision.php';
+                        require_once __DIR__.'/../../financial_health/includes/inventory_reconcile.php';
+                        $revisionItem=khFhStockRevisionItem($book_id,$id);
                         khFhRetireDraftForSource($book_id, $id, (int)auth()->id, 'delete');
 
                         // Keep transaction history before deletion
@@ -3854,6 +3993,7 @@
                         // Purchase records must be handled here using their actual table and reference column.
                         // Do not delete purchases by customer_id, creditor_id or item_id alone.
 
+                        if($revisionItem) prepared_statements('DELETE FROM cashbook_purchases WHERE book_id=? AND transaction_id=?','ii',[$book_id,$id]);
                         // Delete the main transaction last
                        $sql = "DELETE FROM cashbook_transactions WHERE id = ? AND book_id = ?";
                         $result = prepared_statements($sql,'ii',[$id,$book_id]);
@@ -3865,7 +4005,7 @@
                         $sql = "SELECT id FROM cashbook_transactions WHERE id = ? AND book_id = ?";
                         $check = prepared_statements($sql,'ii',[$id,$book_id]);
 
-                        if($check === false){
+                        if($check === false || $check->num_rows !== 0){
                             throw new Exception('Failed to verify transaction deletion');
                         }
 
@@ -3877,21 +4017,21 @@
                         }
 
                         if($creditor_id > 0){
-                            if(!rebuildCreditorLedgerAfterDelete($creditor_id,$book_id)){
-                                throw new Exception('Failed to rebuild creditor balances');
-                            }
+                            khFhRebuildCreditorAfterDelete($book_id,$creditor_id);
                         }
 
-                        mysqli_commit($server);
-                        $response = ['status'=>true,'message'=>'Transaction deleted successfully'];
+                        if($revisionItem) khFhSyncRevisedStock($book_id,$revisionItem,(int)auth()->id);
+                        if (!mysqli_commit($server)) throw new RuntimeException('Unable to commit deletion');
+                        $response = ['status'=>true,'success'=>true,'message'=>'Transaction deleted successfully'];
                         echo json_encode($response);
 
                     }catch(Throwable $e){
                         mysqli_rollback($server);
                         error_log('DeleteTransaction: '.$e->getMessage());
-                        echo json_encode(['status'=>false,'message'=>'Error deleting transaction: '.$e->getMessage()]);
+                        http_response_code($e instanceof DomainException ? 409 : 422);
+                        echo json_encode(['status'=>false,'success'=>false,'message'=>'Deletion rejected: '.$e->getMessage()]);
                     }
-                    break;
+                    exit;
                 case 'transactionFilter':
                     $book_id = (int)request('book_id');
                     $scope = khTransactionScope($book_id);
@@ -8047,6 +8187,7 @@
         }
             
         }else{
+        if ($khPurchaseJson) khPurchaseRespond(['success'=>false,'message'=>'Your session has expired. Sign in again.'],401);
         redirect('../');
     }
 ?>

@@ -136,7 +136,7 @@
             }
             function loadForm(itemId,type){
                 openSide(type.replace(/_/g,' ').toUpperCase());showLoading('.side-modal-content');
-                $.ajax({url:backend,data:{type:type,id:itemId,action:type},success:function(html){$('.side-modal-content').html(html);},error:function(){$('.side-modal-content').html('<div class="alert alert-danger">Unable to load the stock form.</div>');}});
+                $.ajax({url:backend,data:{type:type,id:itemId,action:type},success:function(html){$('.side-modal-content').html(html);},error:function(xhr){const message=(xhr.responseText||'').trim();const detail='Unable to load stock form (HTTP '+xhr.status+'). '+(message&&!/<[^>]+>/.test(message)?message.slice(0,300):'Check the PHP error log or your stock permissions.');$('.side-modal-content').empty().append($('<div>',{class:'alert alert-danger',text:detail}));}});
             }
             function fetchData(section){
                 if(!section)return;
@@ -175,7 +175,8 @@
                 if(window.xdialog&&typeof xdialog.startSpin==='function')xdialog.startSpin();
                 fetch(url,{method:'POST',body:new FormData(form)}).then(async response=>{
                     const body=await response.text();let result;
-                    try{result=JSON.parse(body);}catch(error){if(formId==='newItemForm' && response.ok && !/<(?:!doctype|html|body)\b/i.test(body)){result={success:true,message:'Stock item saved.'};}else{throw new Error('Unexpected server response: '+body.slice(0,150));}}
+                    try{result=JSON.parse(body);}catch(error){if(formId==='newItemForm' && response.ok && !/<(?:!doctype|html|body)\b/i.test(body)){result={success:true,message:'Stock item saved.'};}else{throw new Error('Unable to confirm save. Check stock history before retrying.');}}
+                    if(!result || typeof result!=='object')throw new Error('Unable to confirm save. Check stock history before retrying.');
                     if(!response.ok||result.success===false||result.status===false||result.error){throw new Error(result.message||result.error||'Unable to save stock.');}
                     return result;
                 }).then(result=>{

@@ -6,6 +6,7 @@ function khPermissionCatalog() { return [
         'customers.view' => 'Customers',
         'creditors.view' => 'Creditors',
         'stock.view' => 'Stock overview',
+        'stock.manage' => 'Receive and issue stock',
         'stocktake.view' => 'Stocktaking',
         'items.view' => 'Items',
         'purchases.view' => 'Purchases',

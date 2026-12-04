@@ -13,7 +13,7 @@ if (!$id) { http_response_code(400); exit('Invalid creditor ID.'); }
 $creditor = creditorFind($id);
 if (!$creditor) { http_response_code(404); exit('Creditor not found.'); }
 $bookId = (int)$creditor->book_id;
-if (function_exists('khCanAccessBook') && !khCanAccessBook($bookId)) {
+if (!khCan('creditors.view',$bookId)) {
     http_response_code(403);
     exit('Book access denied.');
 }

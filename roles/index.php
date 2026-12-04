@@ -45,6 +45,10 @@ if ($isAdmin && $permissionRoles && !in_array($selectedRole,array_map(fn($r)=>(i
 $permissions = $isAdmin ? krFetch('SELECT id,permission_key,module,description FROM cashbook_permissions ORDER BY module,permission_key') : [];
 $selectedPermissions = $isAdmin && $selectedRole ? krFetch('SELECT permission_id FROM cashbook_role_permissions WHERE role_id=?','i',[$selectedRole]) : [];
 $checked = array_fill_keys(array_map(fn($r)=>(int)$r['permission_id'],$selectedPermissions),true);
+$permissionGroups = [];
+foreach ($permissions as $permission) {
+    $permissionGroups[$permission['module']][] = $permission;
+}
 pageHeader('Roles & Access');
 ?>
 <div class="container-fluid py-4">
@@ -69,56 +73,150 @@ pageHeader('Roles & Access');
         </div>
     </div>
     <?php if ($isAdmin): ?>
-    <div class="card shadow-sm mb-4" id="role-permissions">
-        <div class="card-header"><strong><i class="fa fa-lock mr-1"></i> Role Permission Definitions</strong></div>
-        
+    <style>
+        #role-permissions .kh-permission-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; }
+        #role-permissions .kh-permission-search { flex: 1 1 15rem; }
+        #role-permissions .kh-permission-search[hidden] { display: none; }
+        #role-permissions .kh-permission-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+            align-items: start;
+            gap: .75rem;
+        }
+        #role-permissions .kh-permission-group { border: 1px solid #dce4e9; border-radius: .45rem; min-width: 0; }
+        #role-permissions .kh-permission-module {
+            background: #f4f8f5;
+            border-bottom: 1px solid #dce4e9;
+            border-radius: .45rem .45rem 0 0;
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: .75rem;
+            padding: .6rem .75rem;
+        }
+        #role-permissions .kh-permission-option {
+            display: flex;
+            gap: .55rem;
+            align-items: flex-start;
+            padding: .55rem .75rem;
+            margin: 0;
+            cursor: pointer;
+        }
+        #role-permissions .kh-permission-option + .kh-permission-option { border-top: 1px solid #edf1f3; }
+        #role-permissions .kh-permission-option:hover,
+        #role-permissions .kh-permission-option:focus-within { background: #f4f8f5; }
+        #role-permissions .kh-permission-option input { flex: none; margin-top: .23rem; }
+        #role-permissions .kh-permission-key { display: block; overflow-wrap: anywhere; }
+        #role-permissions .kh-permission-option[hidden],
+        #role-permissions .kh-permission-group[hidden] { display: none; }
+    </style>
+    <section class="card shadow-sm mb-4" id="role-permissions" aria-labelledby="role-permissions-title">
         <div class="card-body">
-            <div class="alert alert-info">These permission definitions are shared across all businesses. Only system administrators can edit them.</div>
-            <form method="get" class="form-inline mb-3">
-                <input type="hidden" name="business_id" value="<?=$businessId?>">
-                <label for="roleSelect" class="mr-2">Role</label>
-                <select class="form-control mr-2" id="roleSelect" name="role_id" onchange="this.form.submit()">
-                    <?php foreach($permissionRoles as $role): ?>
-                        <option value="<?=(int)$role['id']?>" <?=(int)$role['id']===$selectedRole?'selected':''?>><?=krHtml(ucwords(str_replace('_',' ',$role['name'])))?></option>
-                        <?php endforeach; ?>
-                </select>
-                <noscript>
-                    <button class="btn btn-secondary btn-flat">Load</button>
-                </noscript>
-            </form>
-            <hr>
-            
-            <?php if (!$permissions): ?>
-                <div class="alert alert-warning">Permission definitions are missing. Initialize the RBAC tables before editing permissions.</div>
-            <?php endif; ?>
+            <h2 class="h5 mb-1" id="role-permissions-title">Role permissions</h2>
+            <p class="small text-muted mb-3">Changes to a role apply to its assignments across all businesses.</p>
 
-            <form method="post" action="save/index.php">
-                <input type="hidden" name="csrf" value="<?=krHtml($csrf)?>">
-                <input type="hidden" name="action" value="permissions">
-                <input type="hidden" name="business_id" value="<?=$businessId?>">
-                <input type="hidden" name="role_id" value="<?=$selectedRole?>">
-                <div class="row">
-                    <?php foreach($permissions as $permission): ?>
-                        <div class="col-lg-3 col-md-5 mb-3 form-check border mx-1 mt-0">
-                            <label class="d-flex align-items-start form-check-label">
-                                <input class="mt-1 mr-2" type="checkbox" name="permission_ids[]" value="<?=(int)$permission['id']?>" <?=isset($checked[(int)$permission['id']])?'checked':''?>>
-                                <span><strong><?=krHtml($permission['description'])?></strong>
-                                    <small class="text-muted d-block"><?=krHtml($permission['permission_key'])?></small>
-                                </span>
-                            </label>
-                        </div>
-                    <?php endforeach; ?>
-                </div>
-                <div class="text-right">
-                    <button type="submit" class="btn btn-success btn-flat" <?=(!$selectedRole || !$permissions)?'disabled':''?>><i class="fa fa-save mr-1"></i> Save Role Permissions</button>
-                </div>
-            </form>
+            <div class="kh-permission-toolbar mb-3">
+                <form method="get" action="index.php#role-permissions">
+                    <input type="hidden" name="business_id" value="<?=$businessId?>">
+                    <label for="roleSelect" class="small mb-1">Role</label>
+                    <select class="form-control form-control-sm" id="roleSelect" name="role_id" onchange="this.form.submit()">
+                        <?php foreach ($permissionRoles as $role): ?>
+                            <option value="<?=(int) $role['id']?>" <?= (int) $role['id'] === $selectedRole ? 'selected' : ''; ?>>
+                                <?=krHtml(ucwords(str_replace('_', ' ', $role['name'])))?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                    <noscript><button type="submit" class="btn btn-sm btn-secondary mt-2">Load role</button></noscript>
+                </form>
+                <?php if ($permissions && $selectedRole): ?>
+                    <div class="kh-permission-search" id="permission-filter" hidden>
+                        <label for="permission-search" class="small mb-1">Find a permission</label>
+                        <input class="form-control form-control-sm" type="search" id="permission-search" placeholder="Search by module, name or key">
+                    </div>
+                <?php endif; ?>
+            </div>
+
+            <?php if (!$permissions): ?>
+                <div class="alert alert-warning mb-0">Permission definitions are missing. Initialize the RBAC tables before editing permissions.</div>
+            <?php elseif ($selectedRole): ?>
+                <form method="post" action="save_permissions.php" id="permission-editor">
+                    <input type="hidden" name="csrf" value="<?=krHtml($csrf)?>">
+                    <input type="hidden" name="action" value="permissions">
+                    <input type="hidden" name="business_id" value="<?=$businessId?>">
+                    <input type="hidden" name="role_id" value="<?=$selectedRole?>">
+                    <div class="kh-permission-grid">
+                        <?php foreach ($permissionGroups as $module => $group): ?>
+                            <?php $enabled = count(array_filter($group, static fn ($item) => isset($checked[(int) $item['id']]))); ?>
+                            <fieldset class="kh-permission-group" aria-label="<?=krHtml(strtoupper($module === 'sms' ? 'SMS' : $module));?>">
+                                <div class="kh-permission-module">
+                                    <h3 class="h6 mb-0" data-permission-module><?=krHtml($module === 'sms' ? 'SMS' : ucwords(str_replace('_', ' ', $module)));?></h3>
+                                    <span class="small text-muted text-nowrap" data-permission-count><?=$enabled;?> / <?=count($group);?></span>
+                                </div>
+                                <?php foreach ($group as $permission): ?>
+                                    <?php $permissionId = (int) $permission['id']; ?>
+                                    <label class="kh-permission-option">
+                                        <input type="checkbox" name="permission_ids[]" value="<?=$permissionId;?>" <?=isset($checked[$permissionId]) ? 'checked' : '';?>>
+                                        <span>
+                                            <strong class="small"><?=krHtml($permission['description']);?></strong>
+                                            <small class="text-muted kh-permission-key"><?=krHtml($permission['permission_key']);?></small>
+                                        </span>
+                                    </label>
+                                <?php endforeach; ?>
+                            </fieldset>
+                        <?php endforeach; ?>
+                    </div>
+                    <p id="permission-no-matches" class="text-muted py-3 mb-0" role="status" hidden>No permissions match your search.</p>
+                    <div class="d-flex justify-content-between align-items-center flex-wrap border-top mt-3 pt-3">
+                        <span class="small text-muted mr-2" id="permission-selection-count" aria-live="polite"><?=count(array_intersect_key(array_column($permissions, null, 'id'), $checked));?> permissions selected</span>
+                        <button type="submit" class="btn btn-sm btn-success"><i class="fa fa-save mr-1" aria-hidden="true"></i> Save permissions</button>
+                    </div>
+                </form>
+            <?php endif; ?>
         </div>
-    </div>
+    </section>
     <?php endif; ?>
 </div>
 <script>
 (() => {
+    const editor = document.getElementById('permission-editor');
+    if (editor) {
+        const search = document.getElementById('permission-search');
+        const groups = [...editor.querySelectorAll('.kh-permission-group')].map(group => ({
+            group,
+            moduleName: group.querySelector('[data-permission-module]').textContent.toLowerCase(),
+            counter: group.querySelector('[data-permission-count]'),
+            options: [...group.querySelectorAll('.kh-permission-option')]
+        }));
+        const selectionCount = document.getElementById('permission-selection-count');
+        const noMatches = document.getElementById('permission-no-matches');
+        document.getElementById('permission-filter').hidden = false;
+
+        function updateCounts() {
+            let selected = 0;
+            groups.forEach(({counter, options}) => {
+                const count = options.filter(option => option.querySelector('input').checked).length;
+                counter.textContent = count + ' / ' + options.length;
+                selected += count;
+            });
+            selectionCount.textContent = selected + ' permission' + (selected === 1 ? '' : 's') + ' selected';
+        }
+        search.addEventListener('input', () => {
+            const query = search.value.toLowerCase().trim();
+            let anyMatches = false;
+            groups.forEach(({group, moduleName, options}) => {
+                const moduleMatches = moduleName.includes(query);
+                options.forEach(option => {
+                    option.hidden = !moduleMatches && !option.textContent.toLowerCase().includes(query);
+                });
+                group.hidden = options.every(option => option.hidden);
+                if (!group.hidden) anyMatches = true;
+            });
+            noMatches.hidden = anyMatches;
+        });
+        editor.addEventListener('change', updateCounts);
+        updateCounts();
+    }
+
     const alertBox=document.getElementById('roleAlert');
     document.querySelectorAll('.role-change').forEach(button => button.addEventListener('click',async () => {
         const operation=button.dataset.operation;

@@ -4,10 +4,13 @@
 
     if(isVerified())
     {
+        if (empty($_SESSION['kh_customer_delete_csrf'])) $_SESSION['kh_customer_delete_csrf'] = bin2hex(random_bytes(32));
+        if (empty($_SESSION['kh_party_archive_csrf'])) $_SESSION['kh_party_archive_csrf']=bin2hex(random_bytes(32));
         pageHeader('Customers');
 
         $bsid = request('bsid');
         $book = bookFind(encryptor('decrypt',$bsid));
+        if (!$book || !khCan('customers.view',(int)$book->id)) { http_response_code(403); exit('Book access denied.'); }
         $customerDocumentIdentity = khDocumentIdentity((int)$book->id);
 
         /*
@@ -102,6 +105,7 @@
                 c.*,
 
                 COALESCE(ci.items,0) AS items,
+                EXISTS (SELECT 1 FROM cashbook_customer_ledger cl WHERE cl.customer_id=c.id AND cl.book_id=c.book_id) AS has_ledger,
 
                 cr.name AS route,
                 crm.name AS route_manager,
@@ -879,6 +883,9 @@
 
                                                 <?php if(hasRole(['owner','partner','superadministrator'])):?>
 
+                                                    <button type="button" class="btn btn-sm btn-outline-secondary kh-party-archive" data-id="<?=$r['id'];?>" data-operation="<?=empty($r['archived_at'])?'archive':'restore';?>" title="<?=empty($r['archived_at'])?'Archive':'Restore';?>"><i class="fa <?=empty($r['archived_at'])?'fa-archive':'fa-undo';?>"></i> <?=empty($r['archived_at'])?'Archive':'Restore';?></button>
+                                                    <?php if (!empty($r['archived_at'])): ?><span class="badge badge-secondary">Archived</span><?php endif; ?>
+                                                    <?php if (empty($r['archived_at'])): ?>
                                                     <button
                                                         class="btn btn-sm btn-outline-info edit-customer text-muted"
                                                         data-id="<?=$r['id'];?>"
@@ -886,8 +893,9 @@
 
                                                         <i class="fa fa-edit"></i>
 
-                                                    </button>
+                                                    </button><?php endif; ?>
 
+                                                    <?php if(empty($r['has_ledger'])):?>
                                                     <button
                                                         class="btn btn-sm btn-outline-danger delete-customer"
                                                         data-id="<?=$r['id'];?>">
@@ -895,6 +903,7 @@
                                                         <i class="fa fa-trash"></i>
 
                                                     </button>
+                                                    <?php endif;?>
 
                                                 <?php endif;?>
 
@@ -1121,6 +1130,13 @@
 ?>
 
 <script>
+$(document).on('click','.kh-party-archive',function(){
+ const btn=$(this), op=btn.data('operation');
+ if(!confirm(op==='archive'?'Archive this account? Financial history will be preserved.':'Restore this account?')) return;
+ btn.prop('disabled',true);
+ $.ajax({url:'save/index.php',method:'POST',dataType:'json',data:{action:'partyArchive',id:btn.data('id'),operation:op,book_id:<?= (int)$book->id ?>,csrf:<?=json_encode($_SESSION['kh_party_archive_csrf'])?>}}).done(function(r){alert(r.message);if(r.success)location.reload();}).fail(function(xhr){alert(xhr.responseJSON?.message || 'Unable to change account status.');}).always(function(){btn.prop('disabled',false);});
+});
+
 
     /*
     |--------------------------------------------------------------------------
@@ -1507,7 +1523,7 @@
                 )
 
                 .then(function(res){
-                    return res.text();
+                    return res.text().then(function(body){ if (!res.ok) throw new Error(body || "Customer save failed."); return body; });
                 })
 
                 .then(function(response){
@@ -1538,6 +1554,7 @@
                         "AJAX error:",
                         err
                     );
+                    xdialog.info(err.message || "Customer save failed.");
 
                     if(
                         typeof xdialog !== 'undefined' &&
@@ -1680,8 +1697,11 @@
         {
                 $.ajax({
                     url:'save/index.php',
+                    method:'POST',
+                    dataType:'json',
                     data:{
                         action:'deleteCustomer',
+                        csrf_token:<?=json_encode($_SESSION['kh_customer_delete_csrf']);?>,
                         id:id
                     },
                     beforeSend:function(){
@@ -1689,13 +1709,13 @@
                     },
                     success:function(res){
                         xdialog.stopSpin();
-                        xdialog.info( "Customer deleted successfully");
-                        window.location.reload();
+                        if(res.success === true) { window.location.reload(); }
+                        else { xdialog.info(res.message || "Deletion rejected"); }
                     },
 
-                    error:function(){
+                    error:function(xhr){
                         xdialog.stopSpin();
-                        xdialog.info("Error removing customer");
+                        xdialog.info(xhr.responseJSON?.message || "Error removing customer");
                     }
                 });
             }

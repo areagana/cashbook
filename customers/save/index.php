@@ -1,4 +1,26 @@
 <?php
+    // Archive requests must return JSON even when the normal page dispatcher rejects them.
+    if (($_POST['action'] ?? $_GET['action'] ?? '') === 'partyArchive') {
+        ob_start();
+        ini_set('display_errors', '0');
+        ini_set('log_errors', '1');
+        try {
+            require_once(__DIR__ . '/../../assets/functions.php');
+            if (!function_exists('khPartyArchiveAction')) {
+                throw new RuntimeException('Archive helper missing: install the latest assets/functions.php.');
+            }
+            if (ob_get_length()) ob_clean();
+            khPartyArchiveAction('customers');
+            throw new RuntimeException('Archive helper returned without a response.');
+        } catch (Throwable $e) {
+            ob_clean();
+            error_log('Customer archive endpoint: '.$e->getMessage());
+            http_response_code(500);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['success'=>false,'message'=>'Customer archive endpoint failed. Check PHP error log for Customer archive endpoint details.']);
+            exit;
+        }
+    }
     require_once(__DIR__ . '/../../assets/functions.php');
     require_once(__DIR__ . '/../../assets/document_identity.php');
     if(isVerified() && hasRole(['owner','partner','staff','superadministrator']))
@@ -216,20 +238,62 @@
                     <?php
                 break;
                 case 'deleteCustomer':
-                    $id = request('id');
-
-                    // delete customer
-                    $stmt = "DELETE FROM cashbook_customers WHERE id = ?";
-                    $res = prepared_statements($stmt,'i',[$id]);
-                    if($res)
-                    {
-                        echo "Success";
+                    header('Content-Type: application/json; charset=utf-8');
+                    $reply = static function(bool $ok, string $message, int $status=200): void {
+                        http_response_code($status);
+                        echo json_encode(['success'=>$ok,'message'=>$message]);
+                        exit;
+                    };
+                    if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !hasRole(['owner','partner','superadministrator']) || empty($_SESSION['kh_customer_delete_csrf']) || !hash_equals($_SESSION['kh_customer_delete_csrf'], (string)($_POST['csrf_token'] ?? ''))) $reply(false,'Unauthorized deletion request.',403);
+                    $id = filter_var($_POST['id'] ?? null, FILTER_VALIDATE_INT);
+                    if (!$id || $id < 1) $reply(false,'Invalid customer.',400);
+                    try {
+                        $customer = getCustomer($id);
+                        if (!$customer) $reply(false,'Customer not found.',404);
+                        $bookId = (int)$customer->book_id;
+                        if (!khCan('customers.view',$bookId)) $reply(false,'Access denied.',403);
+                        $server->begin_transaction();
+                        khFhLockPeriodBook($bookId);
+                        $locked = prepared_statements('SELECT id FROM cashbook_customers WHERE id=? AND book_id=? FOR UPDATE','ii',[$id,$bookId]);
+                        if (!$locked || $locked->num_rows !== 1) throw new DomainException('Customer not found in this book.');
+                        // Fail closed: inspect conventional references and declared foreign keys.
+                        $refs = prepared_statements("SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND LEFT(TABLE_NAME,9)='cashbook_' AND COLUMN_NAME IN ('customer_id','from_customer_id','to_customer_id') UNION SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME='cashbook_customers' AND REFERENCED_COLUMN_NAME='id'");
+                        if (!$refs) throw new RuntimeException('Unable to inspect dependencies.');
+                        while ($ref = $refs->fetch_assoc()) {
+                            $table=$ref['TABLE_NAME']; $column=$ref['COLUMN_NAME'];
+                            if (!preg_match('/^[a-zA-Z0-9_]+$/D',$table) || !preg_match('/^[a-zA-Z0-9_]+$/D',$column)) throw new RuntimeException('Invalid dependency metadata.');
+                            // Registration-only route/item mappings are not financial history.
+                            if ($column === 'customer_id' && in_array($table, ['cashbook_customer_route','cashbook_customer_items'], true)) continue;
+                            $condition = "`$column`=?";
+                            if ($table === 'cashbook_customer_balances' && $column === 'customer_id') {
+                                $condition .= ' AND (book_id IS NULL OR book_id<>'.(int)$bookId.' OR balance IS NULL OR balance<>0)';
+                            }
+                            $found=prepared_statements("SELECT 1 FROM `$table` WHERE $condition LIMIT 1 FOR UPDATE",'i',[$id]);
+                            if (!$found) throw new RuntimeException('Unable to check customer dependencies.');
+                            if ($found->num_rows) throw new DomainException('Customer has protected records in '.$table.' and cannot be deleted. Preserve the account and its history.');
+                        }
+                        // Remove only known non-financial dependencies after all checks pass.
+                        foreach (['cashbook_customer_route','cashbook_customer_items'] as $mapping) {
+                            if (!prepared_statements("DELETE FROM `$mapping` WHERE customer_id=?",'i',[$id])) throw new RuntimeException('Unable to remove customer assignments.');
+                        }
+                        if (!prepared_statements('DELETE FROM cashbook_customer_balances WHERE customer_id=? AND book_id=? AND balance=0','ii',[$id,$bookId])) throw new RuntimeException('Unable to remove empty balance.');
+                        $stmt=$server->prepare('DELETE FROM cashbook_customers WHERE id=? AND book_id=?');
+                        $stmt->bind_param('ii',$id,$bookId);
+                        if (!$stmt->execute() || $stmt->affected_rows !== 1) throw new RuntimeException('Deletion failed.');
+                        $server->commit();
+                        $reply(true,'Customer deleted successfully.');
+                    } catch (Throwable $e) {
+                        $server->rollback();
+                        error_log('Customer deletion: '.$e->getMessage());
+                        $reply(false,$e instanceof DomainException ? $e->getMessage() : 'Unable to safely delete customer.',409);
                     }
-                    break;
                 case 'Customer-edit':
                         $id = request('customer_id');
                         $customer = getCustomer($id);
-                        $bkid = $customer->book_id;
+                        $bkid = (int)($customer->book_id ?? 0);
+                        if (!$bkid) { http_response_code(404); exit('Customer not found.'); }
+                        khRequirePermission('customers.view', $bkid);
+                        if (!empty($customer->archived_at)) { http_response_code(422); exit('Restore this customer before editing.'); }
                         ?>
                             <form id='newCustomerForm' method="post">
                                 <input type="hidden" name="book_id" value="<?=$bkid;?>">
@@ -241,7 +305,7 @@
                                         <label for="name">NAME:</label>
                                     </div>
                                     <div class="col p-2">
-                                        <input type="text" name="name" id="name" value="<?=$customer->name;?>" class="form-control">
+                                        <input type="text" name="name" id="name" required value="<?=$customer->name;?>" class="form-control">
                                     </div>
                                 </div>
                                 <div class="row mx-1">
@@ -269,11 +333,11 @@
                                         $res = prepared_statements($sql,'i',[$bkid]);
                                     ?>
                                     <div class="col p-2">
-                                        <select name="route_id" id="route_id" class="form-control search-select" required>
-                                            <option value="<?=$customer->route_id;?>"><?=$customer->route;?></option>
+                                        <select name="route_id" id="route_id" class="form-control search-select">
+                                            <option value="">No route assigned</option>
                                             
                                             <?php while($rw = $res->fetch_assoc()):?>
-                                                <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
+                                                <option value="<?=$rw['id'];?>" <?=((int)$rw['id'] === (int)($customer->route_id ?? 0)) ? 'selected' : '';?>><?=$rw['name'];?></option>
                                             <?php endwhile;?>
                                         </select>
                                     </div>
@@ -287,10 +351,10 @@
                                         $res = prepared_statements($sql,'i',[$bkid]);
                                     ?>
                                     <div class="col p-2">
-                                        <select name="route_manager_id" id="route_manager_id" class="form-control search-select" required>
-                                            <option value="<?=$customer->route_manager_id;?>"><?=$customer->route_manager;?></option>
+                                        <select name="route_manager_id" id="route_manager_id" class="form-control search-select">
+                                            <option value="">No manager assigned</option>
                                             <?php while($rw = $res->fetch_assoc()):?>
-                                                <option value="<?=$rw['id'];?>"><?=$rw['name'];?></option>
+                                                <option value="<?=$rw['id'];?>" <?=((int)$rw['id'] === (int)($customer->route_manager_id ?? 0)) ? 'selected' : '';?>><?=$rw['name'];?></option>
                                             <?php endwhile;?>
                                         </select>
                                     </div>

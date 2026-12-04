@@ -138,6 +138,217 @@
         return json_decode(json_encode($row));
     }
 
+    // Shared book management queries.
+    function khBookHasStoredData(int $bookId): bool
+    {
+        static $tables;
+        $tables ??= prepared_statements(
+            "SELECT DISTINCT TABLE_NAME FROM information_schema.COLUMNS " .
+            "WHERE TABLE_SCHEMA=DATABASE() AND COLUMN_NAME='book_id' " .
+            "AND TABLE_NAME LIKE 'cashbook\\_%'"
+        );
+
+        if ($tables->num_rows > 0) {
+            $tables->data_seek(0);
+        }
+        while ($row = $tables->fetch_assoc()) {
+            $table = $row['TABLE_NAME'];
+            if (in_array($table, ['cashbook_books', 'cashbook_book_users'], true)) continue;
+            if (!preg_match('/^[a-zA-Z0-9_]+$/', $table)) {
+                throw new RuntimeException('Invalid database table metadata.');
+            }
+            $records = prepared_statements(
+                "SELECT 1 FROM `{$table}` WHERE book_id=? LIMIT 1", 'i', [$bookId]
+            );
+            if ($records && $records->num_rows > 0) return true;
+        }
+
+        static $relations;
+        $relations ??= prepared_statements(
+            "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE " .
+            "WHERE TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_SCHEMA=DATABASE() " .
+            "AND REFERENCED_TABLE_NAME='cashbook_books' AND REFERENCED_COLUMN_NAME='id'"
+        );
+        if ($relations->num_rows > 0) {
+            $relations->data_seek(0);
+        }
+        while ($row = $relations->fetch_assoc()) {
+            $table = $row['TABLE_NAME'];
+            $column = $row['COLUMN_NAME'];
+            if ($table === 'cashbook_book_users') continue;
+            if (!preg_match('/^[a-zA-Z0-9_]+$/', $table) ||
+                !preg_match('/^[a-zA-Z0-9_]+$/', $column)) {
+                throw new RuntimeException('Invalid foreign key metadata.');
+            }
+            $records = prepared_statements(
+                "SELECT 1 FROM `{$table}` WHERE `{$column}`=? LIMIT 1", 'i', [$bookId]
+            );
+            if ($records && $records->num_rows > 0) return true;
+        }
+        return false;
+    }
+
+    function khBookArchiveAvailable(): bool
+    {
+        return prepared_statements("SHOW COLUMNS FROM cashbook_books WHERE Field = 'archived_at'")->num_rows === 1;
+    }
+
+    require_once __DIR__ . '/sms_credits.php';
+    require_once __DIR__ . '/sms_permissions.php';
+
+    function khCustomerSmsOwnsBook(object $book): bool
+    {
+        $userId = (int) (auth()->id ?? 0);
+        $business = businessFindId((int) $book->business_id);
+        return $userId > 0 && $business && (int) $business->user_id === $userId;
+    }
+
+    function khCustomerSmsPhone(string $contact): ?string
+    {
+        $number = preg_replace('/[\s().-]+/', '', trim($contact));
+        if (preg_match('/^0([347][0-9]{8})$/D', $number, $match)) {
+            return '256' . $match[1];
+        }
+        if (preg_match('/^\+?256[347][0-9]{8}$/D', $number)) {
+            return ltrim($number, '+');
+        }
+        return null;
+    }
+
+    function khCustomerSmsProviderKey(): string
+    {
+        $encodedKey = trim((string) getenv('KASHHUB_SMS_ENCRYPTION_KEY'));
+        if ($encodedKey === '' && PHP_SAPI !== 'cli') {
+            // Use the hosting account's public_html even when the domain serves a nested folder.
+            $siteRoot = dirname(__DIR__);
+            while (basename($siteRoot) !== 'public_html' && dirname($siteRoot) !== $siteRoot) {
+                $siteRoot = dirname($siteRoot);
+            }
+            if (basename($siteRoot) !== 'public_html') {
+                $configuredRoot = $_SERVER['DOCUMENT_ROOT'] ?? '';
+                $siteRoot = $configuredRoot !== '' ? @realpath($configuredRoot) : false;
+            }
+            if ($siteRoot !== false && dirname($siteRoot) !== $siteRoot) {
+                $keyFile = dirname($siteRoot) . DIRECTORY_SEPARATOR . 'kashhub-sms.key';
+                if (@is_file($keyFile) && !@is_link($keyFile) && @is_readable($keyFile)) {
+                    $contents = @file_get_contents($keyFile, false, null, 0, 256);
+                    $encodedKey = is_string($contents) ? trim($contents) : '';
+                }
+            }
+        }
+
+        if ($encodedKey === '') {
+            throw new RuntimeException('The SMS encryption key is missing, empty, or unreadable by PHP.');
+        }
+        $key = base64_decode($encodedKey, true);
+        if ($key === false || strlen($key) !== 32) {
+            throw new RuntimeException('The SMS encryption key must contain one base64-encoded 32-byte key.');
+        }
+        return $key;
+    }
+
+    function khCustomerSmsEncryptPassword(string $password): string
+    {
+        $iv = random_bytes(12);
+        $encrypted = openssl_encrypt(
+            $password, 'aes-256-gcm', khCustomerSmsProviderKey(), OPENSSL_RAW_DATA,
+            $iv, $tag, 'kashhub-sms-provider-v1'
+        );
+        if ($encrypted === false || strlen($tag) !== 16) {
+            throw new RuntimeException('Unable to encrypt the gateway password.');
+        }
+        return base64_encode($iv . $tag . $encrypted);
+    }
+
+    function khCustomerSmsValidateProvider(string $url, string $user, string $sender): void
+    {
+        $parts = parse_url($url);
+        if (!filter_var($url, FILTER_VALIDATE_URL) || ($parts['scheme'] ?? '') !== 'https'
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment'])
+            || strlen($url) > 2048 || $user === '' || strlen($user) > 190
+            || !preg_match('/^[A-Za-z0-9 -]{1,11}$/D', $sender)) {
+            throw new InvalidArgumentException('Enter a valid HTTPS request URL, username and approved sender ID.');
+        }
+    }
+
+    function khCustomerSmsGatewayConfig(?string &$problem = null): ?array
+    {
+        $problem = null;
+        if (!function_exists('curl_init') || !function_exists('openssl_decrypt')) {
+            $problem = 'Enable the PHP cURL and OpenSSL extensions for this website.';
+            return null;
+        }
+        $provider = prepared_statements(
+            'SELECT request_link, username, password, sender_id FROM cashbook_sms_providers WHERE id=1'
+        )->fetch_assoc();
+        if (!$provider) {
+            $problem = 'The website database has no configured EgoSMS provider. Save the provider using the live database connection.';
+            return null;
+        }
+        $url = (string) $provider['request_link'];
+        $user = (string) $provider['username'];
+        $sender = (string) $provider['sender_id'];
+        try {
+            khCustomerSmsValidateProvider($url, $user, $sender);
+            $key = khCustomerSmsProviderKey();
+        } catch (InvalidArgumentException | RuntimeException $error) {
+            $problem = $error->getMessage();
+            return null;
+        }
+
+        $encrypted = base64_decode((string) $provider['password'], true);
+        if ($encrypted === false || strlen($encrypted) < 29) {
+            $problem = 'The stored EgoSMS password is missing or invalid. Run configure_sms_provider.php again.';
+            return null;
+        }
+        $password = openssl_decrypt(
+            substr($encrypted, 28), 'aes-256-gcm', $key, OPENSSL_RAW_DATA,
+            substr($encrypted, 0, 12), substr($encrypted, 12, 16), 'kashhub-sms-provider-v1'
+        );
+        if ($password === false || $password === '') {
+            $problem = 'The website key could not decrypt the stored EgoSMS password. Save the provider with the same key used by the website.';
+            return null;
+        }
+        return compact('url', 'user', 'password', 'sender');
+    }
+
+    function khCustomerSmsSend(array $config, string $number, string $message): array
+    {
+        $payload = json_encode([
+            'method' => 'SendSms',
+            'userdata' => ['username' => $config['user'], 'password' => $config['password']],
+            'msgdata' => [['number' => $number, 'message' => $message, 'senderid' => $config['sender'], 'priority' => 0]],
+        ], JSON_THROW_ON_ERROR);
+        $curl = curl_init($config['url']);
+        if ($curl === false) {
+            throw new RuntimeException('Unable to initialize SMS request.');
+        }
+        try {
+            curl_setopt_array($curl, [
+                CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+                CURLOPT_POST => true,
+                CURLOPT_POSTFIELDS => $payload,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_CONNECTTIMEOUT => 5,
+                CURLOPT_TIMEOUT => 20,
+            ]);
+            $raw = curl_exec($curl);
+            $http = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+        } finally {
+            curl_close($curl);
+        }
+        $response = is_string($raw) ? json_decode($raw, true) : null;
+        if ($http < 200 || $http >= 300 || !in_array($response['Status'] ?? null, ['OK', 'Failed'], true)) {
+            return ['unknown', null];
+        }
+        $reference = $response['MsgFollowUpUniqueCode'] ?? null;
+        return [
+            $response['Status'] === 'OK' ? 'accepted' : 'failed',
+            is_scalar($reference) ? substr((string) $reference, 0, 190) : null,
+        ];
+    }
+
     function transactionFind($id)
     {
         global $server;
@@ -613,6 +824,15 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
             return false;
         }
 
+        // Validate the classification before any ledger write.
+        if (!in_array($type, ['credit_purchase', 'creditorPayment', 'creditorInjection'], true)) {
+            throw new DomainException('Unsupported creditor ledger transaction type.');
+        }
+        $source = prepared_statements('SELECT type, creditor_id FROM cashbook_transactions WHERE id=? AND book_id=?', 'ii', [$trans_id, (int)$book_id])->fetch_assoc();
+        if (!$source || $source['type'] !== $type || (int)$source['creditor_id'] !== $creditor_id) {
+            throw new DomainException('Creditor ledger classification does not match source transaction.');
+        }
+
         /*
         |--------------------------------------------------------------------------
         | CHECK EXISTING LEDGER TRANSACTION
@@ -1020,7 +1240,13 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
 
                             <?php endif; ?>
 
-                            <div class="ml-auto">
+                            <?php if ($showSmsNav = khSmsCanOpenDashboard()): ?>
+                                <a class="btn btn-sm btn-outline-light ml-auto mr-2" href="../customers/sms/dashboard.php">
+                                    <i class="fa fa-comment mr-1" aria-hidden="true"></i> SMS
+                                </a>
+                            <?php endif; ?>
+
+                            <div class="<?=$showSmsNav ? '' : 'ml-auto';?>">
 
                                 <?php if (
                                     isset($_SESSION['auth']) &&
@@ -1423,7 +1649,13 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
 
                             <?php endif; ?>
 
-                            <div class="ml-auto">
+                            <?php if ($showSmsNav = khSmsCanOpenDashboard()): ?>
+                                <a class="btn btn-sm btn-outline-light ml-auto mr-2" href="../../customers/sms/dashboard.php">
+                                    <i class="fa fa-comment mr-1" aria-hidden="true"></i> SMS
+                                </a>
+                            <?php endif; ?>
+
+                            <div class="<?=$showSmsNav ? '' : 'ml-auto';?>">
 
                                 <?php if (
                                     isset($_SESSION['auth']) &&
@@ -2075,6 +2307,71 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
                 $book_id
             ]
         );
+    }
+
+    /** Rebuild one creditor's running balances inside the caller's transaction.
+     * The caller must hold the business book lock. No independent commit.
+     */
+    function recalculateCreditorLedger($creditor_id, $book_id)
+    {
+        $creditor_id = (int)$creditor_id;
+        $book_id = (int)$book_id;
+        $owner = prepared_statements(
+            'SELECT id FROM cashbook_creditors WHERE id=? AND book_id=? FOR UPDATE',
+            'ii', [$creditor_id, $book_id]
+        );
+        if ($creditor_id <= 0 || $book_id <= 0 || $owner->num_rows !== 1) {
+            throw new DomainException('Creditor does not belong to this book.');
+        }
+        $snapshots = prepared_statements(
+            'SELECT id FROM cashbook_creditor_balances WHERE creditor_id=? AND book_id=? FOR UPDATE',
+            'ii', [$creditor_id, $book_id]
+        );
+        if ($snapshots->num_rows > 1) {
+            throw new DomainException('Duplicate creditor balance snapshots require reconciliation.');
+        }
+        $rows = prepared_statements(
+            'SELECT id, credit_amount, debit_amount, balance, created_at FROM cashbook_creditor_ledger WHERE creditor_id=? AND book_id=? ORDER BY created_at, id FOR UPDATE',
+            'ii', [$creditor_id, $book_id]
+        );
+        $balance = 0.0;
+        $date = date('Y-m-d');
+        while ($row = $rows->fetch_assoc()) {
+            $balance = round($balance + (float)$row['credit_amount'] - (float)$row['debit_amount'], 2);
+            if (abs($balance) > 99999999.99) {
+                throw new DomainException('Creditor balance exceeds the current database precision.');
+            }
+            if ($row['balance'] === null || abs((float)$row['balance'] - $balance) > 0.001) {
+                prepared_statements('UPDATE cashbook_creditor_ledger SET balance=? WHERE id=? AND book_id=? AND creditor_id=?',
+                    'diii', [$balance, (int)$row['id'], $book_id, $creditor_id]);
+            }
+            $date = substr($row['created_at'], 0, 10);
+        }
+        if (saveCreditorBalance($creditor_id, $balance, $date) === false) {
+            throw new RuntimeException('Could not save creditor balance.');
+        }
+        return true;
+    }
+
+
+    // Verify the three payment records inside the caller's database transaction.
+    function khVerifyCreditorPaymentReferences(int $bookId, int $transactionId): void
+    {
+        $t = prepared_statements('SELECT creditor_id, type, debit_amount FROM cashbook_transactions WHERE id=? AND book_id=? FOR UPDATE', 'ii', [$transactionId,$bookId])->fetch_assoc();
+        if (!$t || $t['type'] !== 'creditorPayment' || (int)$t['creditor_id'] <= 0 || (float)$t['debit_amount'] <= 0) {
+            throw new DomainException('Invalid creditor payment source.');
+        }
+        $creditor = (int)$t['creditor_id'];
+        $owner = prepared_statements('SELECT id FROM cashbook_creditors WHERE id=? AND book_id=? FOR UPDATE','ii',[$creditor,$bookId]);
+        $cash = prepared_statements('SELECT creditor_id,type,amount FROM cashbook_cashouts WHERE transaction_id=? AND book_id=? FOR UPDATE','ii',[$transactionId,$bookId]);
+        $ledger = prepared_statements('SELECT creditor_id,type,debit_amount,credit_amount FROM cashbook_creditor_ledger WHERE transaction_id=? AND book_id=? FOR UPDATE','ii',[$transactionId,$bookId]);
+        if ($owner->num_rows !== 1 || $cash->num_rows !== 1 || $ledger->num_rows !== 1) {
+            throw new DomainException('Creditor payment requires one valid creditor, cash-out and ledger record.');
+        }
+        $c = $cash->fetch_assoc(); $l = $ledger->fetch_assoc();
+        if ((int)$c['creditor_id'] !== $creditor || (int)$l['creditor_id'] !== $creditor || $c['type'] !== $t['type'] || $l['type'] !== $t['type'] || abs((float)$c['amount']-(float)$t['debit_amount']) > 0.005 || abs((float)$l['debit_amount']-(float)$t['debit_amount']) > 0.005 || abs((float)$l['credit_amount']) > 0.005) {
+            throw new DomainException('Creditor payment references or amounts do not reconcile.');
+        }
     }
 
     function recalculateCreditorLedgerFromTransaction(
@@ -3153,5 +3450,63 @@ function hasRole($roles, $permission = null, $bookId = null, $businessId = null)
         );
     }
 
+/** Call inside the caller's database transaction, before financial writes. */
+function khFhLockPeriodBook(int $bookId): void {
+    if ($bookId <= 0 || !prepared_statements('SELECT id FROM cashbook_books WHERE id=? FOR UPDATE','i',[$bookId])->num_rows) {
+        throw new DomainException('Invalid accounting book.');
+    }
+}
+function khFhAssertOpenPeriod(int $bookId, string $date, bool $lock = true): void {
+    $date = str_replace('T',' ',trim($date));
+    $format = strlen($date) === 10 ? 'Y-m-d' : (strlen($date) === 16 ? 'Y-m-d H:i' : 'Y-m-d H:i:s');
+    $parsed = DateTimeImmutable::createFromFormat('!'.$format,$date);
+    if (!$parsed || $parsed->format($format) !== $date) throw new DomainException('Invalid accounting date.');
+    $day = $parsed->format('Y-m-d');
+    if ($lock) khFhLockPeriodBook($bookId);
+    $rows = prepared_statements("SELECT id FROM cashbook_financial_periods WHERE book_id=? AND starts_on<=? AND ends_on>=? AND status<>'open' LIMIT 1".($lock?' FOR UPDATE':''),'iss',[$bookId,$day,$day]);
+    if ($rows->num_rows) throw new DomainException('Closed accounting period');
+}
+
 // KashHub central access-control functions
 require_once __DIR__.'/rbac.php';
+
+// Account lifecycle: callers must hold the book lock inside a transaction.
+function khPartyActiveCheck(string $party,int $bookId,int $id,bool $settlement=false): void {
+    if ($id<=0) return;
+    if (!in_array($party,['customers','creditors'],true)) throw new LogicException('Invalid party type');
+    $row=prepared_statements("SELECT archived_at FROM cashbook_$party WHERE id=? AND book_id=? FOR UPDATE",'ii',[$id,$bookId])->fetch_assoc();
+    if (!$row) throw new DomainException('Account does not belong to this book.');
+    if ($row['archived_at']!==null && !$settlement) throw new DomainException('Account is archived. Restore it before creating new obligations.');
+}
+function khPartyArchiveAction(string $party): void {
+    global $server;
+    header('Content-Type: application/json; charset=utf-8');
+    $started=false;
+    $stage="authorization";
+    try {
+        if (!in_array($party,['customers','creditors'],true) || !isVerified() || !hasRole(['owner','partner','superadministrator'])) throw new DomainException('Access denied.');
+        if (($_SERVER['REQUEST_METHOD']??'')!=='POST' || empty($_SESSION['kh_party_archive_csrf']) || !hash_equals($_SESSION['kh_party_archive_csrf'],(string)($_POST['csrf']??''))) throw new DomainException('Invalid request. Refresh and try again.');
+        $id=(int)($_POST['id']??0); $book=(int)($_POST['book_id']??0); $op=$_POST['operation']??'';
+        if ($id<=0 || $book<=0 || !khCan($party.'.view',$book) || !in_array($op,['archive','restore'],true)) throw new DomainException('Invalid account or access denied.');
+        $stage='schema verification';
+        $columns=prepared_statements("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",'s',['cashbook_'.$party]);
+        $present=[]; while ($column=$columns->fetch_assoc()) $present[] = strtolower($column['COLUMN_NAME']);
+        $missing=array_diff(['archived_at','archived_by','restored_at','restored_by'],$present);
+        if ($missing) throw new DomainException('Account archiving migration required for cashbook_'.$party.': missing '.implode(', ',$missing).'. Run assets/db_tables.php --migrate.');
+        $stage='locking account';
+        $server->begin_transaction(); $started=true; khFhLockPeriodBook($book);
+        $row=prepared_statements("SELECT archived_at FROM cashbook_$party WHERE id=? AND book_id=? FOR UPDATE",'ii',[$id,$book])->fetch_assoc();
+        if (!$row) throw new DomainException('Account not found.');
+        if (($op==='archive')===($row['archived_at']!==null)) throw new DomainException('Account already has the requested status.');
+        $set=$op==='archive'?'archived_at=NOW(),archived_by=?':'archived_at=NULL,restored_at=NOW(),restored_by=?';
+        $stage="saving account status";
+        prepared_statements("UPDATE cashbook_$party SET $set WHERE id=? AND book_id=?",'iii',[(int)auth()->id,$id,$book]);
+        $server->commit(); $started=false;
+        echo json_encode(['success'=>true,'message'=>$op==='archive'?'Account archived successfully.':'Account restored successfully.']);
+    } catch(Throwable $e) {
+        if ($started) $server->rollback();
+        error_log('Account lifecycle ['.$stage.']: '.$e->getMessage()); http_response_code($e instanceof DomainException?422:500);
+        echo json_encode(['success'=>false,'message'=>$e instanceof DomainException?$e->getMessage():'Unable to change account status at '.$stage.'. Check the PHP error log for Account lifecycle details.']);
+    }
+    exit;
+}

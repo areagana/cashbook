@@ -20,6 +20,7 @@
             $canManageCategories = khCan('categories.view', $bookId);
             $canManagePaymodes = khCan('paymodes.view', $bookId);
             $canStock = khCan('stock.view', $bookId);
+            $canSendSms = function_exists('khSmsCanSendFromBook') && khSmsCanSendFromBook($book);
             if ($scope === 'none' && !$canCreate) {
                 $bookToken = rawurlencode((string)request('bkid'));
                 $destinations = [
@@ -35,6 +36,10 @@
                         header('Location: '.$url.$bookToken);
                         exit;
                     }
+                }
+                if ($canSendSms) {
+                    header('Location: ../customers/sms/?bkid=' . $bookToken);
+                    exit;
                 }
                 http_response_code(403);
                 exit('No authorized modules are assigned for this book.');
@@ -53,6 +58,12 @@
             if($book && !empty($book->business_id)){
                 $business = businessFindId($book->business_id);
             }
+
+            $currentUserId = (int) auth()->id;
+            $canManageBook = $business && $currentUserId > 0
+                && (int) $business->user_id === $currentUserId;
+            $isArchived = !empty($book->archived_at);
+            $bookDetails = trim((string) ($book->details ?? $book->Details ?? ''));
 
             // Fallback to the authenticated user's business where necessary.
             if(!$business){
@@ -87,7 +98,13 @@
                             <img src="<?=htmlspecialchars($businessLogo,ENT_QUOTES,'UTF-8');?>" alt="<?=htmlspecialchars($businessName,ENT_QUOTES,'UTF-8');?>">
                         </div>
                         <div>
-                            <h2><?=htmlspecialchars($book->name,ENT_QUOTES,'UTF-8');?></h2>
+                            <h2>
+                                <?=htmlspecialchars((string) $book->name, ENT_QUOTES, 'UTF-8');?>
+                                <?php if ($isArchived): ?><span class="badge badge-secondary">Archived</span><?php endif; ?>
+                            </h2>
+                            <?php if ($bookDetails !== ''): ?>
+                                <p><?=htmlspecialchars($bookDetails, ENT_QUOTES, 'UTF-8');?></p>
+                            <?php endif; ?>
                             <p>
                                 <strong><?=htmlspecialchars($businessName,ENT_QUOTES,'UTF-8');?></strong>
                                 &nbsp;&bull;&nbsp;
@@ -96,7 +113,18 @@
                             </p>
                         </div>
                     </div>
-                    <div class="kh-header-actions"><?php if($canDashboard):?><a href="../dashboard/?bkid=<?=request('bkid');?>" class="btn btn-primary btn-flat"><i class="fas fa-chart-line"></i> Dashboard</a><?php endif; if($canReport):?><a href="../report/?bkid=<?=request('bkid');?>" class="btn btn-outline-secondary btn-flat"><i class="fas fa-chart-bar"></i> Reports</a><?php endif;?></div>
+                    <div class="kh-header-actions">
+                        <?php if ($canManageBook): ?>
+                            <a class="btn btn-outline-secondary btn-flat" href="../business/#book-<?=$bookId;?>">
+                                <i class="fas fa-cog"></i> Manage book
+                            </a>
+                        <?php endif; ?>
+                        <?php if ($canSendSms): ?>
+                            <a class="btn btn-outline-success btn-flat" href="../customers/sms/?bkid=<?=rawurlencode((string) request('bkid'));?>">
+                                <i class="fas fa-comment"></i> Customer SMS
+                            </a>
+                        <?php endif; ?>
+                        <?php if($canDashboard):?><a href="../dashboard/?bkid=<?=request('bkid');?>" class="btn btn-primary btn-flat"><i class="fas fa-chart-line"></i> Dashboard</a><?php endif; if($canReport):?><a href="../report/?bkid=<?=request('bkid');?>" class="btn btn-outline-secondary btn-flat"><i class="fas fa-chart-bar"></i> Reports</a><?php endif;?></div>
                 </div>
                 <?php if($canStock || $canManageCategories || $canManageCustomers || $canManageRoles || $canManageItems || $canManagePaymodes):?>
                 <div class="kh-quick">
@@ -340,6 +368,42 @@
         }
     ?>
     <script>
+
+        // Scope to the actual new transaction form, not global duplicate IDs.
+        function khSyncSettlementOptions(typeField) {
+            const form = typeField.closest('form');
+            if (!form) return;
+            const action = form.querySelector('input[name="form"]');
+            if (!action || !['newCashinSave','newCashoutSave'].includes(action.value)) return;
+            const field = form.querySelector('select[data-kh-archived]');
+            if (!field) return;
+            const allow = action.value === 'newCashinSave' ? typeField.value === 'payment' : typeField.value === 'creditorPayment';
+            const selected = field.value;
+            field.querySelectorAll('option[data-kh-archive-option]').forEach(o => o.remove());
+            if (allow) {
+                JSON.parse(field.getAttribute('data-kh-archived') || '[]').forEach(row => {
+                    const option = new Option(row.label, String(row.id));
+                    option.setAttribute('data-kh-archive-option','1');
+                    field.add(option);
+                });
+            }
+            field.value = Array.from(field.options).some(o => o.value === selected) ? selected : '';
+            if (action.value === 'newCashoutSave') {
+                field.disabled = !allow;
+                field.required = allow;
+                if (!allow) field.value = '';
+                $(form).find('.expense-creditor').toggle(allow);
+            }
+            $(field).trigger('change.select2');
+            if (selected !== field.value && action.value === 'newCashinSave') {
+                $(form).find('[name="invoice_id"]').empty().append(new Option('Select',''));
+            }
+        }
+        const khTypeSelector = 'select[name="transaction_type"], select[name="expense_type"]';
+        document.addEventListener('change', function(e) {
+            if (e.target.matches && e.target.matches(khTypeSelector)) khSyncSettlementOptions(e.target);
+        }, true);
+        $(document).on('change', khTypeSelector, function(){ khSyncSettlementOptions(this); });
         function toggleMenu(){
             document.getElementById("navLinks").classList.toggle("active");
         }
@@ -381,6 +445,7 @@
                     },
                     success:function(res){
                          $('.side-modal-content').html(res);
+                         $('.side-modal-content').find(khTypeSelector).each(function(){ khSyncSettlementOptions(this); });
                     },
                     error:function(err){
                          $('.side-modal-content').html("<h3 class='text-center'>Error Loading data!!</h3>");
@@ -485,6 +550,7 @@
                     },
                     success:function(res){
                          $('.side-modal-content').html(res);
+                         $('.side-modal-content').find(khTypeSelector).each(function(){ khSyncSettlementOptions(this); });
                     },
                     error:function(err){
                         $('.side-modal-content').html(err);
@@ -493,34 +559,54 @@
             }
         });
 
-        // delete transaction #delete-trans
+        // Display server feedback as escaped text, never raw response HTML.
+        function khDeleteMessage(payload, fallback) {
+            const message = payload && typeof payload.message === 'string'
+                ? payload.message.trim() : '';
+            return $('<div>').text(message || fallback).html();
+        }
+
+        // Delete only reports success when the server explicitly confirms it.
         $(document).on('click','.delete-trans',function(){
-            var id = $(this).data('id');
-            var type = $(this).data('type');
-            if(id !='')
-            {
-                xdialog.confirm("Continue to delete transaction?",function(){
-                    $.ajax({
+            const button = $(this);
+            const id = button.data('id');
+            const type = button.data('type');
+            if (!id || button.prop('disabled')) return;
+            xdialog.confirm('Continue to delete transaction?',function(){
+                if (button.prop('disabled')) return;
+                button.prop('disabled',true);
+                $.ajax({
                     url:'save/index.php',
-                    data:{
-                        id:id,
-                        action:'DeleteTransaction',
-                        type:type
-                    },
+                    type:'POST',
+                    dataType:'json',
+                    data:{id:id,action:'DeleteTransaction',type:type},
                     success:function(res){
-                         xdialog.info('Transaction successful');
-                         console.log(res);
-                        // window.location.reload();
+                        if (!res || res.success !== true || res.status !== true) {
+                            xdialog.warn(khDeleteMessage(res,'Deletion was not confirmed. Refresh before retrying.'));
+                            return;
+                        }
+                        button.data('khDeleted',true);
+                        xdialog.info(khDeleteMessage(res,'Transaction deleted successfully'));
+                        // Refresh totals and transaction list after confirmed deletion.
+                        window.setTimeout(function(){ window.location.reload(); }, 1500);
                     },
-                    error:function(err){
-                        xdialog.warn('Transaction failed');
-                        console.log(err);
+                    error:function(xhr){
+                        let payload = xhr.responseJSON;
+                        if (!payload && xhr.responseText) {
+                            try { payload = JSON.parse(xhr.responseText); } catch (_) {}
+                        }
+                        const fallback = xhr.status === 403 ? 'You do not have permission to delete this transaction.'
+                            : xhr.status === 0 ? 'Connection interrupted. Refresh to verify the transaction before retrying.'
+                            : 'Deletion was not confirmed (HTTP '+xhr.status+'). Refresh before retrying.';
+                        xdialog.warn(khDeleteMessage(payload,fallback));
+                    },
+                    complete:function(){
+                        if (!button.data('khDeleted')) button.prop('disabled',false);
                     }
                 });
-                });                
-            }
+            });
         });
-        
+
         // transaction filter drawer
         function openTransactionFilters(){
             $('#transactionFilterDrawer,#transactionFilterOverlay').addClass('open');

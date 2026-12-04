@@ -6,6 +6,8 @@
 
         $bsid = request('bsid');
         $book = bookFind(encryptor('decrypt',$bsid));
+        $canEditPurchase = $book && (khCan('purchases.edit',(int)$book->id) || khCan('transactions.edit',(int)$book->id));
+        $canCreatePurchase = $book && (khCan('purchases.create',(int)$book->id) || khCan('transactions.create',(int)$book->id));
 
         /*
         ======================================================================
@@ -277,9 +279,9 @@
                     </small>
                 </div>
 
-                <?php if(hasRole(['owner','partner','superadministrator'])):?>
+                <?php if($canCreatePurchase):?>
                     <button
-                        class="btn btn-success btn-flat btn-click mt-2 mt-md-0"
+                        class="btn btn-success btn-flat purchase-form-open mt-2 mt-md-0"
                         data-title="record purchase"
                         data-section="purchase">
                         <i class="fa fa-plus-circle mr-1"></i>
@@ -564,8 +566,8 @@
                             <td class="text-right"><?=$money($r['unit_price']);?></td>
                             <td class="text-right font-weight-bold"><?=$money($r['total']);?></td>
                             <td class="text-center"><button type="button" class="btn btn-sm btn-outline-primary view-item-purchases" data-item-id="<?=(int)$r['item_id'];?>" data-item-name="<?=htmlspecialchars($r['name'], ENT_QUOTES);?>"><i class="fa fa-eye"></i> View</button>
-                                <?php if(hasRole(['owner','partner','superadministrator'])):?>
-                                    <button type="button" class="btn btn-sm btn-outline-info btn-click"
+                                <?php if($canEditPurchase && !empty($r['transaction_id'])):?>
+                                    <button type="button" class="btn btn-sm btn-outline-info purchase-form-open"
                                             data-title="Edit purchase" data-section="purchase"
                                             data-id="<?=(int)$r['id'];?>" title="Edit this purchase">
                                         <i class="fa fa-pencil"></i> Edit
@@ -692,20 +694,20 @@
     /* ================================================================
        EXISTING PURCHASE MODAL FUNCTIONALITY
        ================================================================ */
-    $(document).on('click','.btn-click',function(){
+    $(document).on('click','.purchase-form-open',function(){
         var title = $(this).data('title') || '';
         title = title.toUpperCase();
 
         $('#side-modal-cashin').show();
-        $('.side-modal-title').html(title);
+        $('#side-modal-cashin .side-modal-title').text(title);
 
         var section = $(this).data('section') || '';
         var id = $(this).data('id') || '';
 
-        fetchData(section,id);
+        fetchPurchaseForm(section,id);
     });
 
-    function fetchData(section,id)
+    function fetchPurchaseForm(section,id)
     {
         var book_id = "<?=$book->id;?>";
 
@@ -720,7 +722,7 @@
                     item_id:id
                 },
                 beforeSend:function(){
-                    $('.side-modal-content').html(
+                    $('#side-modal-cashin .side-modal-content').html(
                         "<div class='text-center p-4'>" +
                         "<i class='fa fa-spinner fa-spin fa-2x text-success'></i>" +
                         "<div class='mt-2'>Loading...</div>" +
@@ -728,7 +730,24 @@
                     );
                 },
                 success:function(res){
-                    $('.side-modal-content').html(res);
+                    var $content = $('#side-modal-cashin .side-modal-content');
+                    $content.html(res);
+                    var $form = $content.find('#newPurchaseForm');
+                    if (!$form.length || Number($form.find('[name=purchase_id]').val() || 0) !== Number(id || 0)) {
+                        $content.empty().append($('<div class="alert alert-danger m-3">').text('The correct purchase form was not returned. Please reload and try again.'));
+                        return;
+                    }
+                    syncPurchaseCreditor($form);
+                    if (Number(id) > 0) {
+                        $form.prepend($('<div class="alert alert-info m-2">').text('Editing existing purchase #' + id + '. Keep the original item, purchase type, creditor and date. Inventory and draft journals are recalculated on save.'));
+                        $form.find('[name=item_id], [name=purchase_type], [name=creditor_id], [name=created_at]').each(function(){
+                            if (this.disabled) return;
+                            if (this.tagName === 'SELECT') {
+                                $('<input>', {type:'hidden',name:this.name,value:$(this).val() || ''}).insertAfter(this);
+                                $(this).prop('disabled',true);
+                            } else $(this).prop('readonly',true);
+                        });
+                    }
                 },
                 error:function(xhr, status, error){
                     var response = (xhr.responseText || '').trim();
@@ -738,7 +757,7 @@
                     if (readable) message += '\n' + readable;
                     else if (error) message += '\n' + error;
                     console.error('Purchase form loading failed', {status: xhr.status, response: response});
-                    $('.side-modal-content').empty().append(
+                    $('#side-modal-cashin .side-modal-content').empty().append(
                         $('<div>').addClass('alert alert-danger m-3').css('white-space','pre-wrap').text(message)
                     );
                 }
@@ -749,12 +768,12 @@
     /* ================================================================
        SAVE PURCHASE
        ================================================================ */
-    $(document).on('submit','#newPurchaseForm',function(event){
+    $(document).on('submit','#side-modal-cashin #newPurchaseForm',function(event){
         event.preventDefault();
-        submitSingleForm("newPurchaseForm", "../books/save/index.php");
+        submitPurchaseForm("newPurchaseForm", "../books/save/index.php");
     });
 
-    function submitSingleForm(formId, backendUrl)
+    function submitPurchaseForm(formId, backendUrl)
     {
         const form = document.getElementById(formId);
 
@@ -773,6 +792,7 @@
         if (typeof xdialog !== 'undefined' && xdialog.startSpin) xdialog.startSpin();
 
         const formData = new FormData(form);
+        if (formData.get('purchase_type') === 'cash_purchase') formData.set('creditor_id','0');
 
         fetch(backendUrl, {
             method:'POST',
@@ -780,15 +800,14 @@
         })
         .then(async function(res){
             const responseText = (await res.text()).trim();
-            if (!res.ok) throw new Error('Server error ' + res.status + ': ' + responseText);
             // The purchase save endpoint must explicitly confirm success.
             // Never reload on an HTML error page or an unrecognized response.
             let payload;
             try { payload = JSON.parse(responseText); } catch (_) {
-                throw new Error('The purchase endpoint did not return a JSON success response. Please check the save handler.');
+                throw new Error('Purchase outcome could not be confirmed. Check the purchase list before retrying.');
             }
-            if (payload.success !== true && payload.status !== 'success') {
-                throw new Error(payload.message || payload.error || 'Purchase was not saved.');
+            if (!res.ok || !payload || payload.success !== true) {
+                throw new Error((payload && (payload.message || payload.error)) || 'Purchase was not saved.');
             }
             window.location.reload();
         })
@@ -934,24 +953,20 @@
     });
 
     // calculate amount when quantity and rate have been put
-    $(document).on('blur','#purchase_rate,#purchase_quantity',function(){
+    $(document).on('input','#side-modal-cashin #purchase_rate,#side-modal-cashin #purchase_quantity',function(){
         var rate = $('#purchase_rate').val();
         var qty = $('#purchase_quantity').val();
         var amt = qty * rate;
-        $('#purchase_amount').val(amt);
+        $('#purchase_amount').val(Number.isFinite(amt) ? Math.round(amt * 100) / 100 : '');
     });
 
-    // control creditor selection based on the transaction type
-    $(document).on('change','#purchase_type',function(){
-        var type = $(this).val();
-        // check type to display creditor
-        if(type =='credit_purchase')
-        {
-            $('.purchase-creditor').show('500');
-        }else{
-            $('.purchase-creditor').hide('500');
-        }
-
+    function syncPurchaseCreditor($form) {
+        var credit = $form.find('#purchase_type').val() === 'credit_purchase';
+        $form.find('.purchase-creditor').toggleClass('hidden', !credit).toggle(credit);
+        $form.find('select[name=creditor_id]').prop('required',credit).prop('disabled',!credit);
+    }
+    $(document).on('change','#side-modal-cashin #purchase_type',function(){
+        syncPurchaseCreditor($(this).closest('form'));
     });
 </script>
 

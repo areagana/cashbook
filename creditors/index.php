@@ -2,9 +2,12 @@
     require_once(__dir__.'/../assets/functions.php');
     if(isVerified())
     {
-        pageHeader('Creditors');
         $bsid = request('bsid');
         $book = bookFind(encryptor('decrypt',$bsid));
+        if (!$book || !khCan('creditors.view',(int)$book->id)) { http_response_code(403); exit('Book access denied.'); }
+        if (empty($_SESSION['kh_creditor_delete_csrf'])) $_SESSION['kh_creditor_delete_csrf']=bin2hex(random_bytes(32));
+        if (empty($_SESSION['kh_party_archive_csrf'])) $_SESSION['kh_party_archive_csrf']=bin2hex(random_bytes(32));
+        pageHeader('Creditors');
     ?>
         <?php
             /*
@@ -15,10 +18,11 @@
             $sql = "
                 SELECT
                     c.*,
-                    COALESCE(cb.balance,0) AS balance
+                    COALESCE(cb.balance,0) AS balance,
+                    (EXISTS(SELECT 1 FROM cashbook_creditor_ledger l WHERE l.creditor_id=c.id) OR EXISTS(SELECT 1 FROM cashbook_transactions t WHERE t.creditor_id=c.id) OR cb.creditor_id IS NOT NULL) AS protected_account
                 FROM cashbook_creditors c
                 LEFT JOIN cashbook_creditor_balances cb
-                    ON cb.creditor_id = c.id
+                    ON cb.creditor_id = c.id AND cb.book_id=c.book_id
                 WHERE c.book_id = ?
                 ORDER BY cb.balance DESC, c.name ASC
             ";
@@ -787,7 +791,10 @@
 
                                                         <?php if(hasRole(['owner','partner','superadministrator'])):?>
 
-                                                            <button
+                                                            <button type="button" class="btn btn-sm btn-outline-secondary kh-party-archive" data-id="<?=$r['id'];?>" data-operation="<?=empty($r['archived_at'])?'archive':'restore';?>" title="<?=empty($r['archived_at'])?'Archive':'Restore';?>"><i class="fa <?=empty($r['archived_at'])?'fa-archive':'fa-undo';?>"></i> <?=empty($r['archived_at'])?'Archive':'Restore';?></button>
+                                                    <?php if (!empty($r['archived_at'])): ?><span class="badge badge-secondary">Archived</span><?php endif; ?>
+                                                    <?php if (empty($r['archived_at'])): ?>
+                                                    <button
                                                                 class="btn btn-sm btn-outline-info edit-creditor text-muted"
                                                                 data-id="<?=$r['id'];?>"
                                                                 data-title="<?=htmlspecialchars($r['name'] ?? '',ENT_QUOTES);?>"
@@ -795,9 +802,10 @@
 
                                                                 <i class="fa fa-edit"></i>
 
-                                                            </button>
+                                                            </button><?php endif; ?>
 
 
+<?php if (empty($r['protected_account'])): ?>
                                                             <button
                                                                 class="btn btn-sm btn-outline-danger delete-creditor"
                                                                 data-id="<?=$r['id'];?>"
@@ -806,6 +814,7 @@
                                                                 <i class="fa fa-trash"></i>
 
                                                             </button>
+<?php endif; ?>
 
                                                         <?php endif;?>
 
@@ -902,6 +911,13 @@
             pageFooter();
         ?>
             <script>
+$(document).on('click','.kh-party-archive',function(){
+ const btn=$(this), op=btn.data('operation');
+ if(!confirm(op==='archive'?'Archive this account? Financial history will be preserved.':'Restore this account?')) return;
+ btn.prop('disabled',true);
+ $.ajax({url:'save/index.php',method:'POST',dataType:'json',data:{action:'partyArchive',id:btn.data('id'),operation:op,book_id:<?= (int)$book->id ?>,csrf:<?=json_encode($_SESSION['kh_party_archive_csrf'])?>}}).done(function(r){alert(r.message);if(r.success)location.reload();}).fail(function(xhr){alert(xhr.responseJSON?.message || 'Unable to change account status.');}).always(function(){btn.prop('disabled',false);});
+});
+
                 // click button to show the modal
                 $(document).on('click','.btn-click',function(){
                     var title = $(this).data('title');
@@ -1027,27 +1043,15 @@
                     });
                 });
 
-                // delete creditor
                 $(document).on('click','.delete-creditor',function(){
-                    var id = $(this).data('id');
-                    xdialog.confirm('Confirm to delete creditor?',function(){
-                        $.ajax({
-                            url:'save/index.php',
-                            data:{
-                                action:'deletecreditor',
-                                id:id
-                            },
-                            beforeSend:function(){
-                                xdialog.startSpin();
-                            },
-                            success:function(res){
-                                xdialog.stopSpin();
-                                xdialog.info("creditor deleted successfully");
-                                window.location.reload();
-                            },
-                            error:function(err){
-                                xdialog.info("Error removing creditor");
-                            }
+                    const id=$(this).data('id');
+                    xdialog.confirm('Permanently delete this unused creditor?',function(){
+                        $.ajax({url:'save/index.php',method:'POST',dataType:'json',
+                            data:{action:'deletecreditor',id:id,csrf_token:<?=json_encode($_SESSION['kh_creditor_delete_csrf']);?>},
+                            beforeSend:function(){xdialog.startSpin();},
+                            success:function(res){if(res.success===true){window.location.reload();}else{xdialog.info(res.message || 'Deletion rejected.');}},
+                            error:function(err){xdialog.info(err.responseJSON?.message || 'Unable to delete creditor.');},
+                            complete:function(){xdialog.stopSpin();}
                         });
                     });
                 });

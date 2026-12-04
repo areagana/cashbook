@@ -81,7 +81,8 @@
             'Details'=>'varchar(255) null',
             'user_id'=>'int(11) null',
             'primary_color' => 'VARCHAR(20) NULL',
-            'secondary_color' => 'VARCHAR(20) NULL'
+            'secondary_color' => 'VARCHAR(20) NULL',
+            'archived_at' => 'DATETIME NULL DEFAULT NULL'
         ];
         create_table($table,$columns);
     }
@@ -291,6 +292,10 @@
     {
         $table ='cashbook_customers';
         $columns =[
+            'archived_at'=>'DATETIME NULL',
+            'archived_by'=>'INT(11) NULL',
+            'restored_at'=>'DATETIME NULL',
+            'restored_by'=>'INT(11) NULL',
             'name'=>'varchar(255) null',
             'book_id'=>'int(11) null',
             'contact'=>'varchar(255) null',
@@ -302,10 +307,74 @@
         create_table($table,$columns);
     }
 
+    function cashbook_sms_providers()
+    {
+        create_table('cashbook_sms_providers', [
+            'name' => "VARCHAR(100) NOT NULL DEFAULT 'EgoSMS'",
+            'request_link' => 'VARCHAR(2048) NOT NULL',
+            'username' => 'VARCHAR(190) NOT NULL',
+            'password' => 'TEXT NOT NULL',
+            'sender_id' => 'VARCHAR(11) NOT NULL'
+        ]);
+    }
+
+    function cashbook_sms_commerce()
+    {
+        create_table('cashbook_sms_wallets', [
+            'balance' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0'
+        ], 'INT(11) NOT NULL PRIMARY KEY');
+
+        create_table('cashbook_sms_purchases', [
+            'business_id' => 'INT(11) NOT NULL',
+            'requested_by' => 'INT(11) NOT NULL',
+            'request_key' => 'CHAR(64) NOT NULL UNIQUE',
+            'quantity' => 'INT UNSIGNED NOT NULL',
+            'unit_price' => 'INT UNSIGNED NOT NULL',
+            'payment_reference' => 'VARCHAR(120) NOT NULL',
+            'confirmed_reference' => 'VARCHAR(120) NULL UNIQUE',
+            'rejection_reason' => 'VARCHAR(500) NULL DEFAULT NULL',
+            'status' => "VARCHAR(16) NOT NULL DEFAULT 'pending'",
+            'reviewed_by' => 'INT(11) NULL',
+            'reviewed_at' => 'DATETIME NULL'
+        ]);
+
+        create_table('cashbook_sms_payment_settings', [
+            'mobile_money_number' => 'VARCHAR(20) NOT NULL',
+            'recipient_name' => "VARCHAR(120) NOT NULL DEFAULT ''",
+            'updated_by' => 'INT(11) NOT NULL'
+        ], 'INT(11) NOT NULL PRIMARY KEY');
+
+        create_table('cashbook_sms_delivery_reports', [
+            'match_key' => 'CHAR(64) NOT NULL UNIQUE',
+            'status' => 'VARCHAR(16) NOT NULL',
+            'reported_at' => 'DATETIME NOT NULL'
+        ]);
+    }
+
+    function cashbook_customer_sms()
+    {
+        create_table('cashbook_customer_sms', [
+            'request_key' => 'CHAR(64) NOT NULL UNIQUE',
+            'book_id' => 'INT(11) NOT NULL',
+            'customer_id' => 'INT(11) NOT NULL',
+            'user_id' => 'INT(11) NOT NULL',
+            'customer_name' => 'VARCHAR(255) NULL',
+            'destination' => 'VARCHAR(20) NOT NULL',
+            'message' => 'TEXT NOT NULL',
+            'status' => "VARCHAR(16) NOT NULL DEFAULT 'pending'",
+            'provider_reference' => 'VARCHAR(190) NULL',
+            'credit_units' => 'INT UNSIGNED NOT NULL DEFAULT 0'
+        ]);
+    }
+
     function cashbook_creditors()
     {
         $table ='cashbook_creditors';
         $columns =[
+            'archived_at'=>'DATETIME NULL',
+            'archived_by'=>'INT(11) NULL',
+            'restored_at'=>'DATETIME NULL',
+            'restored_by'=>'INT(11) NULL',
             'name'=>'varchar(255) null',
             'book_id'=>'int(11) null',
             'contact'=>'varchar(255) null',
@@ -346,6 +415,7 @@
         $roles =[
             'owner'=>'OWNER',
             'partner'=>'PARTNER',
+            'sms_manager'=>'SMS MANAGER',
             'staff'=>'STAFF',
             'cashier'=>'CASHIER',
             'stock_manager'=>'STOCK MANAGER',
@@ -368,6 +438,18 @@
                 prepared_statements($sql,'ss',[$key,$role]);
             }
         }
+    }
+
+    function cashbook_inventory_cost_ledger()
+    {
+        create_Table('cashbook_inventory_cost_ledger', [
+            'book_id'=>'INT NOT NULL', 'item_id'=>'INT NOT NULL',
+            'stock_id'=>'INT NOT NULL UNIQUE', 'transaction_id'=>'INT NOT NULL',
+            'status'=>"VARCHAR(20) NOT NULL DEFAULT 'pending'", 'reason'=>'VARCHAR(255) NULL',
+            'movement_hash'=>'CHAR(64) NOT NULL', 'quantity_after'=>'DECIMAL(14,2) NULL',
+            'value_after'=>'DECIMAL(18,2) NULL', 'average_cost'=>'DECIMAL(18,6) NULL',
+            'movement_cost'=>'DECIMAL(18,2) NULL'
+        ]);
     }
 
     function cashbook_stocks()
@@ -447,9 +529,9 @@
             'creditor_id'   => 'int(11) NOT NULL',
             'book_id'       => 'int(11) NOT NULL',
             'item_id'       => 'int(11) NOT NULL',
-            'type'          => "enum('cash_sale','payment','credit_sale','invoice','invoice_return','invoice_payment','invoice_edit','borrowing','repayment','creditorInjection') NOT NULL",
-            'debit_amount'  => 'decimal(10,2) DEFAULT 0',   // increases what customer owes
-            'credit_amount' => 'decimal(10,2) DEFAULT 0',   // reduces what customer owes
+            'type'          => 'VARCHAR(255) NOT NULL',
+            'debit_amount'  => 'decimal(10,2) DEFAULT 0',   // reduces creditor liability
+            'credit_amount' => 'decimal(10,2) DEFAULT 0',   // increases creditor liability
             'transaction_id'  => 'int(11) NULL',
             'paymode_id'   => 'int(11) NULL',
             'quantity'   => 'int(11) NULL',
@@ -818,10 +900,8 @@ function cashbook_role_audit()
         cashbookRbacEnsureIndex('cashbook_role_permissions', 'idx_permission',
             'INDEX `idx_permission` (`permission_id`)');
 
-        // Reuse the permission catalog in assets/rbac.php when it is loaded.
-        if (!function_exists('khPermissionCatalog')) {
-            return;
-        }
+        $catalog = function_exists('khPermissionCatalog') ? khPermissionCatalog() : [];
+        $catalog = array_merge($catalog, khSmsPermissionCatalog());
 
         $statement = $server->prepare('INSERT INTO cashbook_permissions
             (permission_key, module, description) VALUES (?, ?, ?)
@@ -830,7 +910,7 @@ function cashbook_role_audit()
             throw new RuntimeException('Could not prepare RBAC permission seed.');
         }
 
-        foreach (khPermissionCatalog() as $key => $description) {
+        foreach ($catalog as $key => $description) {
             $module = explode('.', $key, 2)[0];
             $statement->bind_param('sss', $key, $module, $description);
             if (!$statement->execute()) {
@@ -1221,6 +1301,17 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
         createCashbookStocktakeTables();
         khFinancialHealthInstallTables();
         cashbook_creditor_ledger();
+        // Explicit, repeatable migration; preserve existing classification strings.
+        $creditorType = $server->query("SHOW COLUMNS FROM cashbook_creditor_ledger LIKE 'type'");
+        if (!$creditorType || !($creditorColumn = $creditorType->fetch_assoc())) {
+            throw new RuntimeException('Unable to inspect creditor ledger type');
+        }
+        if (strtolower($creditorColumn['Type']) !== 'varchar(255)') {
+            if (!$server->query('ALTER TABLE cashbook_creditor_ledger MODIFY COLUMN type VARCHAR(255) NOT NULL')) {
+                throw new RuntimeException('Creditor ledger type migration failed');
+            }
+        }
+
         cashbook_creditor_balances();
         cashbook_creditors();
         cashbook_item_stock_balances();
@@ -1240,11 +1331,15 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
         cashbook_items();
         cashbook_paymodes();
         cashbook_customers();
+        cashbook_sms_providers();
+        cashbook_customer_sms();
+        cashbook_sms_commerce();
         cashbook_business_profile();
         createCashbookBusinessFeatureTables();
         cashbook_roles();
         createCashbookRbacTables();
         cashbook_stocks();
+        cashbook_inventory_cost_ledger();
         cashbook_transaction_edits();
         cashbook_customer_ledger();
         cashbook_invoices();

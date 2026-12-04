@@ -220,6 +220,15 @@ if (!function_exists('khNavFeatureEnabled')) {
                 </li>
                 <?php endif; ?>
 
+                <?php if (function_exists('khSmsCanSendFromBook') && khSmsCanSendFromBook($book)): ?>
+                    <li class="sidebar-item">
+                        <a href="../customers/sms/?bkid=<?=rawurlencode($bsid);?>" class="sidebar-link">
+                            <i class="fa fa-comment" aria-hidden="true"></i>
+                            <span>Customer SMS</span>
+                        </a>
+                    </li>
+                <?php endif; ?>
+
                 <!-- CUSTOMERS -->
 
                 <?php if ((khNavFeatureEnabled('customers', $navBusinessId) && khCan('customers.view',(int)$book->id))): ?>
@@ -673,6 +682,15 @@ if (!function_exists('khNavFeatureEnabled')) {
                         <span>Home</span>
                     </a>
                 </li>
+                <?php endif; ?>
+
+                <?php if (function_exists('khSmsCanSendFromBook') && khSmsCanSendFromBook($book)): ?>
+                    <li class="sidebar-item">
+                        <a href="../../customers/sms/?bkid=<?=rawurlencode($bsid);?>" class="sidebar-link">
+                            <i class="fa fa-comment" aria-hidden="true"></i>
+                            <span>Customer SMS</span>
+                        </a>
+                    </li>
                 <?php endif; ?>
 
                 <!-- CUSTOMERS -->
