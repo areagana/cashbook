@@ -632,6 +632,7 @@
             'contact2'    => 'varchar(255) NOT NULL',
             'nin'           => 'varchar(255) NULL',
             'residence'       => 'varchar(255) NULL',
+            'login_user_id' => 'INT(11) NULL DEFAULT NULL',
             'user_id'       => 'int(11) NULL'
         ];
         create_table($table, $columns);
@@ -671,9 +672,12 @@
             'name'  => 'varchar(255) NOT NULL',
             'details'  => 'varchar(255) NOT NULL',
             'managers'  => 'varchar(255) NULL',
+            'sales_user_id' => 'INT(11) NULL DEFAULT NULL',
             'user_id'  => 'int(11) NULL'
         ];
         create_table($table, $columns);
+        cashbookRbacEnsureIndex($table, 'ix_route_book_seller',
+            'INDEX `ix_route_book_seller` (`book_id`, `sales_user_id`, `id`)');
     }
 
     function cashbook_customer_items()
@@ -913,7 +917,12 @@ function cashbook_role_audit()
             'INDEX `idx_permission` (`permission_id`)');
 
         $catalog = function_exists('khPermissionCatalog') ? khPermissionCatalog() : [];
-        $catalog = array_merge($catalog, khSmsPermissionCatalog());
+        $catalog = array_merge($catalog, khSmsPermissionCatalog(), [
+            'routes.sales' => 'Record assigned route sales and view own receipts',
+        ]);
+        $installRouteSalesDefaults = !prepared_statements(
+            "SELECT id FROM cashbook_permissions WHERE permission_key='routes.sales'"
+        )->fetch_assoc();
 
         $statement = $server->prepare('INSERT INTO cashbook_permissions
             (permission_key, module, description) VALUES (?, ?, ?)
@@ -930,6 +939,39 @@ function cashbook_role_audit()
             }
         }
         $statement->close();
+        if ($installRouteSalesDefaults) {
+            if (!$server->query("INSERT INTO cashbook_role_permissions (role_id,permission_id)
+                SELECT r.id,p.id FROM cashbook_roles r JOIN cashbook_permissions p
+                    ON p.permission_key IN ('books.view','routes.sales')
+                LEFT JOIN cashbook_role_permissions rp ON rp.role_id=r.id AND rp.permission_id=p.id
+                WHERE r.name='route_manager' AND rp.role_id IS NULL")) {
+                throw new RuntimeException('Could not install Route Manager default permissions.');
+            }
+        }
+        $routePermissions = [
+            'routes.statement' => 'View assigned route statements and customers',
+            'routes.customers.create' => 'Add customers to assigned routes',
+        ];
+        if (!$server->begin_transaction()) throw new RuntimeException('Could not initialize route permissions.');
+        try {
+            foreach ($routePermissions as $permission => $description) {
+                if (prepared_statements('SELECT id FROM cashbook_permissions WHERE permission_key=? FOR UPDATE',
+                    's', [$permission])->fetch_assoc()) continue;
+                $permissionId = prepared_statements(
+                    "INSERT INTO cashbook_permissions (permission_key,module,description) VALUES (?,'routes',?)",
+                    'ss', [$permission, $description]
+                );
+                prepared_statements(
+                    "INSERT INTO cashbook_role_permissions (role_id,permission_id)
+                     SELECT id,? FROM cashbook_roles WHERE name='route_manager'",
+                    'i', [$permissionId]
+                );
+            }
+            if (!$server->commit()) throw new RuntimeException('Could not save route workspace permissions.');
+        } catch (Throwable $error) {
+            $server->rollback();
+            throw $error;
+        }
     }
 
     /*
@@ -1388,8 +1430,17 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
             'sale_type' => 'VARCHAR(16) NULL DEFAULT NULL',
             'sale_date' => 'DATE NULL DEFAULT NULL',
             'book_id' => 'INT(11) NOT NULL',
-            'user_id' => 'INT(11) NOT NULL'
+            'user_id' => 'INT(11) NOT NULL',
+            'route_id' => 'INT(11) NULL DEFAULT NULL',
+            'route_name' => 'VARCHAR(255) NULL',
+            'seller_name' => 'VARCHAR(255) NULL',
+            'customer_id' => 'INT(11) NULL DEFAULT NULL',
+            'customer_snapshot' => 'TEXT NULL',
+            'payment_name' => 'VARCHAR(255) NULL',
+            'sale_total' => 'DECIMAL(16,2) NULL DEFAULT NULL'
         ]);
+        cashbookRbacEnsureIndex('cashbook_sale_batches', 'ix_sale_batches_book_seller',
+            'INDEX `ix_sale_batches_book_seller` (`book_id`, `user_id`, `id`)');
         create_table('cashbook_sale_batch_lines', [
             'batch_id' => 'INT(11) NOT NULL',
             'transaction_id' => 'INT(11) NOT NULL UNIQUE',

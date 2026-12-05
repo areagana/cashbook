@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/route_access.php';
 $khSaleCatalog = __DIR__ . '/../books/item_sale_catalog.php';
 if (is_file($khSaleCatalog)) {
     require_once $khSaleCatalog;
@@ -425,7 +426,19 @@ if (!function_exists('khNavFeatureEnabled')) {
 
                 <!-- ROUTES -->
 
-                <?php if ((khNavFeatureEnabled('routes', $navBusinessId) && khCan('routes.view',(int)$book->id))): ?>
+                <?php
+                $routeManagerNav = khIsRouteManagerInBusiness($navBusinessId);
+                $showAssignedRoutes = khCanUseAssignedRoutes((int) $book->id, 'routes.statement')
+                    || khCanUseAssignedRoutes((int) $book->id, 'routes.customers.create');
+                ?>
+                <?php if ($routeManagerNav && $showAssignedRoutes): ?>
+                    <li class="sidebar-item">
+                        <a href="../books/my_routes.php?bkid=<?=rawurlencode((string) $bsid);?>" class="sidebar-link">
+                            <i class="fa fa-route"></i>
+                            <span>My routes</span>
+                        </a>
+                    </li>
+                <?php elseif (!$routeManagerNav && khNavFeatureEnabled('routes', $navBusinessId) && khCan('routes.view', (int) $book->id)): ?>
                     <li class="sidebar-item">
 
                     <a
@@ -442,7 +455,7 @@ if (!function_exists('khNavFeatureEnabled')) {
 
                 <!-- ROUTE MANAGERS -->
 
-                <?php if ((khNavFeatureEnabled('routes', $navBusinessId) && khCan('route_managers.view',(int)$book->id))): ?>
+                <?php if (!$routeManagerNav && khNavFeatureEnabled('routes', $navBusinessId) && khCan('route_managers.view', (int) $book->id)): ?>
                     <li class="sidebar-item">
 
                     <a
@@ -893,7 +906,19 @@ if (!function_exists('khNavFeatureEnabled')) {
 
                 <!-- ROUTES -->
 
-                <?php if ((khNavFeatureEnabled('routes', $navBusinessId) && khCan('routes.view',(int)$book->id))): ?>
+                <?php
+                $routeManagerNav = khIsRouteManagerInBusiness($navBusinessId);
+                $showAssignedRoutes = khCanUseAssignedRoutes((int) $book->id, 'routes.statement')
+                    || khCanUseAssignedRoutes((int) $book->id, 'routes.customers.create');
+                ?>
+                <?php if ($routeManagerNav && $showAssignedRoutes): ?>
+                    <li class="sidebar-item">
+                        <a href="../../books/my_routes.php?bkid=<?=rawurlencode((string) $bsid);?>" class="sidebar-link">
+                            <i class="fa fa-route"></i>
+                            <span>My routes</span>
+                        </a>
+                    </li>
+                <?php elseif (!$routeManagerNav && khNavFeatureEnabled('routes', $navBusinessId) && khCan('routes.view', (int) $book->id)): ?>
                     <li class="sidebar-item">
 
                     <a
@@ -910,7 +935,7 @@ if (!function_exists('khNavFeatureEnabled')) {
 
                 <!-- ROUTE MANAGERS -->
 
-                <?php if ((khNavFeatureEnabled('routes', $navBusinessId) && khCan('route_managers.view',(int)$book->id))): ?>
+                <?php if (!$routeManagerNav && khNavFeatureEnabled('routes', $navBusinessId) && khCan('route_managers.view', (int) $book->id)): ?>
                     <li class="sidebar-item">
 
                     <a

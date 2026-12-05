@@ -1,6 +1,7 @@
 <?php
 
 require_once(__DIR__.'/../assets/functions.php');
+require_once __DIR__ . '/login_access.php';
 
 
 /*
@@ -22,7 +23,7 @@ if(!isVerified())
 |--------------------------------------------------------------------------
 */
 
-pageHeader('Route Managers');
+
 
 
 /*
@@ -49,29 +50,12 @@ $book = bookFind(
 |--------------------------------------------------------------------------
 */
 
-if(!$book)
-{
-    ?>
-
-        <div class="container-fluid p-4">
-
-            <div class="alert alert-warning">
-
-                <strong>Book not found.</strong>
-
-                The requested business book could not be loaded.
-
-            </div>
-
-        </div>
-
-    <?php
-
-    pageFooter();
-
-    exit;
+if (!$book || (!khCanManageRouteManager($book) && !khCan('route_managers.view', (int) $book->id))) {
+    http_response_code(403);
+    exit('You do not have access to route managers for this book.');
 }
-
+$canManageRouteManager = khCanManageRouteManager($book);
+pageHeader('Route Managers');
 
 /*
 |--------------------------------------------------------------------------
@@ -942,11 +926,7 @@ if($res)
 
         <?php
         if(
-            hasRole([
-                'owner',
-                'partner',
-                'superadministrator'
-            ])
+            $canManageRouteManager
         ):
         ?>
 
@@ -1267,11 +1247,7 @@ if($res)
 
             <?php
             if(
-                hasRole([
-                    'owner',
-                    'partner',
-                    'superadministrator'
-                ])
+                $canManageRouteManager
             ):
             ?>
 
@@ -1705,11 +1681,7 @@ if($res)
 
                                     <?php
                                     if(
-                                        hasRole([
-                                            'owner',
-                                            'partner',
-                                            'superadministrator'
-                                        ])
+                                        $canManageRouteManager
                                     ):
                                     ?>
 
@@ -1724,10 +1696,7 @@ if($res)
 
                                             <?php
                                             if(
-                                                hasRole([
-                                                    'owner',
-                                                    'superadministrator'
-                                                ])
+                                                $canManageRouteManager
                                             ):
                                             ?>
 
@@ -1859,11 +1828,7 @@ if($res)
 
                 <?php
                 if(
-                    hasRole([
-                        'owner',
-                        'partner',
-                        'superadministrator'
-                    ])
+                    $canManageRouteManager
                 ):
                 ?>
 
@@ -2280,118 +2245,39 @@ $(document).on(
 |--------------------------------------------------------------------------
 */
 
-function saveRouteManagerForm(
-    form
-)
-{
+$(document).on('change', '#kh-manager-login', function () {
+    const fields = document.getElementById('kh-route-new-account');
+    const creating = this.value === 'new';
+    fields.hidden = !creating;
+    fields.querySelectorAll('input').forEach(input => {
+        input.disabled = !creating;
+        input.required = creating;
+    });
+});
 
-    /*
-    |--------------------------------------------------------------------------
-    | PREVENT DOUBLE SUBMISSION
-    |--------------------------------------------------------------------------
-    */
-
-    if(
-        form.dataset.saving ===
-        '1'
-    )
-    {
-        return;
-    }
-
-
-    form.dataset.saving =
-        '1';
-
-
-    var formData =
-        new FormData(
-            form
-        );
-
-
+async function saveRouteManagerForm(form) {
+    if (form.dataset.saving === '1') return;
+    form.dataset.saving = '1';
+    const feedback = form.querySelector('[data-route-manager-error]');
+    feedback.hidden = true;
     xdialog.startSpin();
-
-
-    fetch(
-        '../books/save/index.php',
-        {
-
-            method:
-                'POST',
-
-            body:
-                formData
-
-        }
-    )
-
-    .then(
-        function(response)
-        {
-
-            if(!response.ok)
-            {
-
-                throw new Error(
-                    'HTTP '
-                    +
-                    response.status
-                );
-
-            }
-
-
-            return response.text();
-
-        }
-    )
-
-    .then(
-        function(response)
-        {
-
-            console.log(
-                'Route Manager response:',
-                response
-            );
-
-
-            xdialog.stopSpin();
-
-
-            window.location.reload();
-
-        }
-    )
-
-    .catch(
-        function(error)
-        {
-
-            form.dataset.saving =
-                '0';
-
-
-            xdialog.stopSpin();
-
-
-            console.error(
-                'Route Manager save error:',
-                error
-            );
-
-
-            xdialog.alert(
-                'Unable to save the Route Manager.'
-            );
-
-        }
-    );
-
+    try {
+        const response = await fetch('../books/save/index.php', {
+            method: 'POST',
+            body: new FormData(form)
+        });
+        const message = await response.text();
+        if (!response.ok) throw new Error(message.trim() || 'Unable to save the route manager.');
+        if (message.trim() !== 'Route manager saved.') throw new Error('Save could not be confirmed. Reload before trying again.');
+        window.location.reload();
+    } catch (error) {
+        feedback.textContent = error.message;
+        feedback.hidden = false;
+    } finally {
+        form.dataset.saving = '0';
+        xdialog.stopSpin();
+    }
 }
-
-
 
 /*
 |--------------------------------------------------------------------------

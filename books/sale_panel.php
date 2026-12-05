@@ -13,7 +13,11 @@ try {
         $saleItems = khSaleCatalogItems($bookId, null, $productionItems);
         $saleChoices = [
             'category_id' => prepared_statements('SELECT id,name FROM cashbook_categories WHERE book_id=? ORDER BY name','i',[$bookId])->fetch_all(MYSQLI_ASSOC),
-            'customer_id' => prepared_statements('SELECT id,name FROM cashbook_customers WHERE book_id=? AND archived_at IS NULL ORDER BY name','i',[$bookId])->fetch_all(MYSQLI_ASSOC),
+            'customer_id' => prepared_statements(
+                'SELECT id,name FROM cashbook_customers WHERE book_id=? AND archived_at IS NULL'
+                . (!empty($route) ? ' AND route_id=?' : '') . ' ORDER BY name',
+                !empty($route) ? 'ii' : 'i', !empty($route) ? [$bookId, $routeId] : [$bookId]
+            )->fetch_all(MYSQLI_ASSOC),
             'paymode_id' => prepared_statements('SELECT id,name FROM cashbook_paymodes WHERE book_id=? ORDER BY name','i',[$bookId])->fetch_all(MYSQLI_ASSOC),
         ];
         $batchReady = true;
@@ -43,7 +47,10 @@ try {
                     aria-controls="kh-batch-sale" aria-expanded="false">Credit sale</button>
             </div>
         </div>
-        <form id="kh-batch-sale" class="card-body" hidden data-return-url="<?=$saleEsc('sale.php?bkid=' . rawurlencode($bookToken));?>" action="save/index.php" method="post">
+        <form id="kh-batch-sale" class="card-body" hidden data-return-url="<?=$saleEsc($saleReturnUrl ?? ('sale.php?bkid=' . rawurlencode($bookToken)));?>" action="save/index.php" method="post">
+            <?php if (!empty($route)): ?>
+                <input type="hidden" name="route_sale_id" value="<?=(int) $routeId;?>">
+            <?php endif; ?>
             <input type="hidden" name="transaction_type" value="">
             <input type="hidden" name="action" value="SaveForm">
             <input type="hidden" name="form" value="newBatchSale">

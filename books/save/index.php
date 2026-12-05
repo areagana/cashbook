@@ -27,11 +27,12 @@
         echo json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
         exit;
     }
-    function khConfirmBatchSale(int $bookId, int $batchId, int $itemCount, bool $alreadySaved = false): void {
+    function khConfirmBatchSale(int $bookId, int $batchId, int $itemCount, bool $alreadySaved = false, bool $routed = false): void {
         $_SESSION['kh_batch_sale_confirmation'][$bookId] = [
             'batch_id' => $batchId,
             'item_count' => $itemCount,
             'already_saved' => $alreadySaved,
+            'routed' => $routed,
         ];
         khPurchaseRespond([
             'success' => true,
@@ -304,6 +305,40 @@
             $user_id = auth()->id;
             $action = request('action');
             // Authorization is checked on every request, including direct AJAX calls.
+            if (($action === 'fetchForm' && in_array(request('section'), ['route_manager', 'route-manager-edit'], true))
+                || ($action === 'SaveForm' && in_array(request('form'), ['newRouteManagerSave', 'routeManagerEditSave'], true))) {
+                require_once __DIR__ . '/../../route_managers/login_access.php';
+                $managerBook = bookFind((int) request('book_id'));
+                if (!$managerBook || !khCanManageRouteManager($managerBook)) {
+                    http_response_code(403);
+                    exit('Route manager access is restricted to the business owner or system administrator.');
+                }
+                if ($action === 'SaveForm') {
+                    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') { http_response_code(405); exit; }
+                    try {
+                        khRouteManagerSave($managerBook, (int) auth()->id);
+                        exit('Route manager saved.');
+                    } catch (DomainException $error) {
+                        http_response_code(422);
+                        exit($error->getMessage());
+                    } catch (Throwable $error) {
+                        error_log('KashHub route manager save failed: ' . $error->getMessage());
+                        http_response_code(500);
+                        exit('Unable to save the route manager. Check that the latest migration has run.');
+                    }
+                }
+                $id = (int) request('route_manager_id');
+                $manager = $id > 0 ? prepared_statements(
+                    'SELECT * FROM cashbook_route_managers WHERE book_id=? AND id=?',
+                    'ii', [(int) $managerBook->id, $id]
+                )->fetch_assoc() : null;
+                if (request('section') === 'route-manager-edit' && !$manager) {
+                    http_response_code(404);
+                    exit('Route manager not found in this book.');
+                }
+                khRouteManagerForm($managerBook, $manager);
+                exit;
+            }
             if ($action === 'fetchForm') {
                 $bookId = (int)request('book_id');
                 $formPermission = [
@@ -339,8 +374,14 @@
                         : (khCan('purchases.create', $purchaseBookId) || khCan('transactions.create', $purchaseBookId));
                     if (!$purchaseAllowed) { khPurchaseRespond(['success'=>false,'message'=>'Purchase save denied for this book.'],403); }
                 }
-                if ($form === 'newBatchSale' && (!$khBatchSaleJson || !khCan('transactions.create', (int) request('book_id')))) {
-                    khPurchaseRespond(['success'=>false,'message'=>'Sale access denied for this book.'],403);
+                if ($form === 'newBatchSale') {
+                    require_once __DIR__ . '/../route_sales.php';
+                    $saleBookId = (int) request('book_id');
+                    $routed = filter_var($_POST['route_sale_id'] ?? '0', FILTER_VALIDATE_INT) > 0;
+                    if (!$khBatchSaleJson || (!khCan('transactions.create', $saleBookId)
+                        && (!$routed || !khCanRecordRouteSale($saleBookId)))) {
+                        khPurchaseRespond(['success'=>false,'message'=>'Sale access denied for this book.'],403);
+                    }
                 }
                 $newForms = ['newCashinSave','newCashoutSave'];
                 $editForms = ['editCashinSave','editCashoutSave'];
@@ -1177,117 +1218,6 @@
                                         </form>
                                     <?php
                                 break;
-                            case 'route_manager':
-                                    ?>
-                                        <form id='newRouteManagerForm' method="post">
-                                            <div class="row mx-1">
-                                                <input type="hidden" name="book_id" value="<?=$bkid;?>">
-                                                <input type="hidden" name="form" value='newRouteManagerSave'>
-                                                <input type="hidden" name="action" value='SaveForm'>
-                                                <div class="col-md-3 p-2">
-                                                    <label for="user_name">NAME:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="name" id="route_manager_name" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="Contact1">CONTACT 1:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="contact1" id="contact1" class="form-control">
-                                                </div>
-                                            </div>
-                                             <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="Contact2">CONTACT 2:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="contact2" id="contact2" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="nin">NIN:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="nin" id="nin" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="residence">RESIDENCE:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="residence" id="residence" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="roww mx-1">
-                                                <div class="col p-2">
-                                                    <button  type='submit' class="btn btn-flat btn-primary right saveRouteManager">Save</button>
-                                                </div>
-                                            </div>
-                                        </form>
-                                    <?php
-                                break;
-                            case 'route-manager-edit':
-                                $id = request('route_manager_id');
-                                $manager = routeManagerFind($id);
-                                    ?>
-                                        <form id='newRouteManagerForm' method="post">
-                                            <div class="row mx-1">
-                                                <input type="hidden" name="book_id" value="<?=$bkid;?>">
-                                                <input type="hidden" name="route_manager_id" value="<?=$id;?>">
-                                                <input type="hidden" name="form" value='newRouteManagerSave'>
-                                                <input type="hidden" name="action" value='SaveForm'>
-                                                <div class="col-md-3 p-2">
-                                                    <label for="user_name">NAME:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="name" value="<?=$manager->name;?>" id="route_manager_name" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="Contact1">CONTACT 1:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="contact1" value="<?=$manager->contact1;?>"  id="contact1" class="form-control">
-                                                </div>
-                                            </div>
-                                             <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="Contact2">CONTACT 2:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="contact2" value="<?=$manager->contact2;?>" id="contact2" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="nin">NIN:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="nin" value="<?=$manager->nin;?>" id="nin" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="residence">RESIDENCE:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="residence" value="<?=$manager->residence;?>" id="residence" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="roww mx-1">
-                                                <div class="col p-2">
-                                                    <button  type='submit' class="btn btn-flat btn-primary right saveRouteManager">Save</button>
-                                                </div>
-                                            </div>
-                                        </form>
-                                    <?php
-                                break;
                             case 'route':
                                 ?>
                                      <form id='newRouteForm' method="post">
@@ -2034,7 +1964,11 @@
                                         || !hash_equals($_SESSION['kh_batch_sale_csrf'], $csrf)) {
                                         throw new DomainException('Refresh the Books page before submitting the sale.');
                                     }
-                                    $payloadHash = hash('sha256', serialize([$book_id, $user_id, $type, $category_id, $payment_mode, $date, $customer_id, $rows]));
+                                    $routeId = filter_var($_POST['route_sale_id'] ?? '0', FILTER_VALIDATE_INT);
+                                    if ($routeId === false || $routeId < 0) throw new DomainException('Choose a valid sales route.');
+                                    $salePayload = [$book_id, $user_id, $type, $category_id, $payment_mode, $date, $customer_id, $rows];
+                                    if ($routeId > 0) $salePayload[] = $routeId;
+                                    $payloadHash = hash('sha256', serialize($salePayload));
                                     $existing = prepared_statements(
                                         'SELECT id, payload_hash FROM cashbook_sale_batches WHERE request_key=? AND book_id=? AND user_id=?',
                                         'sii', [$token, $book_id, $user_id]
@@ -2043,12 +1977,12 @@
                                         if (!hash_equals($existing['payload_hash'], $payloadHash)) {
                                             throw new DomainException('This sale was already saved. Reload before starting a new one.');
                                         }
-                                        khConfirmBatchSale($book_id, (int) $existing['id'], count($rows), true);
+                                        khConfirmBatchSale($book_id, (int) $existing['id'], count($rows), true, $routeId > 0);
                                     }
                                 }
 
                                 $khBatchSaleStage = 'opening the sale transaction';
-                                mysqli_begin_transaction($server);
+                                if (!mysqli_begin_transaction($server)) throw new RuntimeException('Unable to start the sale transaction.');
                                 if ($isBatchSale) {
                                     $lineNumber++;
                                     $khBatchSaleStage = 'checking line ' . $lineNumber;
@@ -2060,6 +1994,21 @@
                                     if (!prepared_statements('SELECT id FROM cashbook_categories WHERE id=? AND book_id=?','ii',[$category_id,$book_id])->num_rows
                                         || ($type === 'cash_sale' && !prepared_statements('SELECT id FROM cashbook_paymodes WHERE id=? AND book_id=?','ii',[$payment_mode,$book_id])->num_rows)) {
                                         throw new DomainException('Select a category and, for cash sales, a payment mode from this book.');
+                                    }
+                                    if ($routeId === 0 && prepared_statements(
+                                        khRouteSalesSelect() . ' WHERE r.book_id=? AND COALESCE(m.login_user_id,r.sales_user_id)=? LIMIT 1 FOR UPDATE',
+                                        'ii', [$book_id, $user_id]
+                                    )->fetch_assoc()) {
+                                        throw new DomainException('Choose an assigned route in the sales point before saving.');
+                                    }
+                                    if ($routeId > 0) {
+                                        $khBatchSaleStage = 'checking the sales route and customer';
+                                        $route = khRouteSaleAssignment($book_id, $routeId, $user_id);
+                                        $routeCustomer = khRouteSaleCustomer($book_id, $routeId, $customer_id);
+                                        $paymentName = $type === 'cash_sale' ? prepared_statements(
+                                            'SELECT name FROM cashbook_paymodes WHERE id=? AND book_id=?',
+                                            'ii', [$payment_mode, $book_id]
+                                        )->fetch_assoc()['name'] : null;
                                     }
                                     $seenItems = [];
                                     foreach ($rows as $row) {
@@ -2210,12 +2159,22 @@
 
 
                                 }
+                                if ($isBatchSale && $routeId > 0) {
+                                    $khBatchSaleStage = 'saving route sale details';
+                                    prepared_statements(
+                                        'UPDATE cashbook_sale_batches SET route_id=?, route_name=?, seller_name=?,
+                                         customer_id=?, customer_snapshot=?, payment_name=?, sale_total=? WHERE id=?',
+                                        'ississdi', [$routeId, $route['name'], auth()->name, $customer_id ?: null,
+                                            json_encode($routeCustomer, JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR),
+                                            $paymentName, array_sum(array_column($saleLines, 2)), $batchId]
+                                    );
+                                }
                                 $khBatchSaleStage = 'committing the sale';
                                 if (!mysqli_commit($server)) {
                                     throw new RuntimeException('Unable to commit sale.');
                                 }
                                 if ($isBatchSale) {
-                                    khConfirmBatchSale($book_id, (int) $batchId, count($saleLines));
+                                    khConfirmBatchSale($book_id, (int) $batchId, count($saleLines), false, $routeId > 0);
                                 }
                                 $_SESSION['success'] = 'Transaction saved successfully';
                             }catch(Throwable $e){
@@ -2232,7 +2191,7 @@
                                                 'sii', [$token, $book_id, $user_id]
                                             )->fetch_assoc();
                                             if ($existing && hash_equals($existing['payload_hash'], $payloadHash)) {
-                                                khConfirmBatchSale($book_id, (int) $existing['id'], count($rows), true);
+                                                khConfirmBatchSale($book_id, (int) $existing['id'], count($rows), true, $routeId > 0);
                                             }
                                         } catch (Throwable $lookupError) {
                                             error_log('KashHub batch sale retry lookup failed: ' . $lookupError->getMessage());
@@ -3503,48 +3462,6 @@
 
                             break;
 
-                        case 'routeManagerEditSave':
-                                $book_id = request('book_id');
-                                $residence = request('residence');
-                                $name = request('name');
-                                $contact1 = request('contact1');
-                                $contact2 = request('contact2');
-                                $nin = request('nin');
-                                $business_id = bookFind($book_id)->business_id;
-                                $manager_id = request('manager_id') ?? "";
-
-                                // check if user already exists and edit
-                                    // save the content
-                                    if(!empty($manager_id))
-                                    {   
-                                        $sql = "UPDATE cashbook_route_managers SET name = ?,nin=?,contact1 = ?,contact2 = ?,residence = ?,book_id = ? WHERE id = ?";
-                                        prepared_statements($sql,'sssssi',[$name,$nin,$contact1,$contact2,$residence,$manager_id]);
-                                    }
-
-                            break;
-                        case 'newRouteManagerSave':
-
-                            $book_id = request('book_id');
-                            $residence = request('residence');
-                            $name = request('name');
-                            $contact1 = request('contact1');
-                            $contact2 = request('contact2');
-                            $nin = request('nin');
-                            $business_id = bookFind($book_id)->business_id;
-                            $user_id = auth()->id;
-                            $manager_id = request('route_manager_id') ?? "";
-                            
-                            if(empty($manager_id))
-                            {
-                                $sql = "INSERT INTO cashbook_route_managers SET name = ?,nin=?,contact1 = ?,contact2 = ?,residence = ?,book_id = ?,user_id = ?";
-                                prepared_statements($sql,'sssssii',[$name,$nin,$contact1,$contact2,$residence,$book_id,$user_id]);
-                                $record_id = $server->insert_id;
-                            }else{
-                                $sql = "UPDATE cashbook_route_managers SET name = ?,nin=?,contact1 = ?,contact2 = ?,residence = ?,user_id = ? WHERE id = ?";
-                                prepared_statements($sql,'sssssii',[$name,$nin,$contact1,$contact2,$residence,$user_id,$manager_id]);
-                            }
-                                
-                            break;
                         case 'newRouteSave':
                             /*
                             |--------------------------------------------------------------------------
@@ -3553,6 +3470,11 @@
                             */
 
                             $book_id = (int)request('book_id');
+                            if (!khCan('routes.view', $book_id)) {
+                                http_response_code(403);
+                                exit('Route access denied for this book.');
+                            }
+
 
                             $name = trim(
                                 request('name') ?? ''
@@ -3578,6 +3500,14 @@
                             | VALIDATION
                             |--------------------------------------------------------------------------
                             */
+
+                            if ($manager > 0 && !prepared_statements(
+                                'SELECT id FROM cashbook_route_managers WHERE id=? AND book_id=?',
+                                'ii', [$manager, $book_id]
+                            )->fetch_assoc()) {
+                                http_response_code(422);
+                                exit('Select a route manager from this book.');
+                            }
 
                             if($book_id <= 0)
                             {

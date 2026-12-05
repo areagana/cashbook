@@ -1,6 +1,7 @@
 <?php
 
 require_once(__DIR__.'/../../assets/functions.php');
+require_once __DIR__ . '/../login_access.php';
 
 
 /*
@@ -9,19 +10,10 @@ require_once(__DIR__.'/../../assets/functions.php');
 |--------------------------------------------------------------------------
 */
 
-if(
-    !isVerified() ||
-    !hasRole([
-        'owner',
-        'partner',
-        'superadministrator'
-    ])
-)
-{
-    redirect('../');
-    exit;
+if (!isVerified()) {
+    http_response_code(403);
+    exit('Sign in to view route manager details.');
 }
-
 
 /*
 |--------------------------------------------------------------------------
@@ -119,6 +111,14 @@ switch($action)
 
         $manager =
             $managerRes->fetch_assoc();
+
+        $managerBook = bookFind((int) $manager['book_id']);
+        if (!$managerBook || (!khCanManageRouteManager($managerBook) &&
+            !khCan('route_managers.view', (int) $managerBook->id))) {
+            http_response_code(403);
+            exit('Route manager access denied.');
+        }
+
 
 
         /*
@@ -2176,26 +2176,18 @@ switch($action)
             );
 
 
-        $sql = "
-
-            SELECT *
-
-            FROM cashbook_transactions
-
-            WHERE customer_id = ?
-
-            ORDER BY created_at DESC
-
-        ";
-
-
-        $res =
-            prepared_statements(
-                $sql,
-                'i',
-                [$id]
-            );
-
+        $customer = prepared_statements('SELECT book_id FROM cashbook_customers WHERE id=?', 'i', [$id])->fetch_assoc();
+        $customerBook = $customer ? bookFind((int) $customer['book_id']) : null;
+        if (!$customerBook || (!khCanManageRouteManager($customerBook) &&
+            (!khCan('route_managers.view', (int) $customerBook->id) ||
+             !khCan('transactions.view_all', (int) $customerBook->id)))) {
+            http_response_code(403);
+            exit('Customer transaction access denied.');
+        }
+        $res = prepared_statements(
+            'SELECT * FROM cashbook_transactions WHERE customer_id=? AND book_id=? ORDER BY created_at DESC',
+            'ii', [$id, (int) $customerBook->id]
+        );
 
         $credits = [];
 

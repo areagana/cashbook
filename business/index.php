@@ -1,6 +1,7 @@
 <?php
 require_once(__DIR__.'/../assets/functions.php');
 require_once __DIR__ . '/../assets/sms_credits.php';
+require_once __DIR__ . '/../assets/route_access.php';
 if (isVerified())
 {
     pageHeader('Home');
@@ -71,6 +72,7 @@ if (isVerified())
         [$businessId, $currentUserId]
     );
     $isVerifiedBusinessOwner = $ownerResult && (bool) $ownerResult->fetch_assoc();
+    $routeManagerHome = khIsRouteManagerInBusiness($businessId);
 
     $canManageBusinessProfile = $isVerifiedBusinessOwner
         || hasRole(['owner', 'superadministrator']);
@@ -126,14 +128,17 @@ if (isVerified())
     {
         while ($book = $bookResult->fetch_assoc())
         {
-            $cashinResult = prepared_statements($cashins,'i',[$book['id']]);
-            $cashinRow = $cashinResult ? $cashinResult->fetch_assoc() : ['credits' => 0];
-            $credits = (float)($cashinRow['credits'] ?? 0);
-            $cashoutResult = prepared_statements($cashouts,'i', [$book['id']]);
-            $cashoutRow = $cashoutResult ? $cashoutResult->fetch_assoc() : ['debits' => 0];
-            $debits = (float)($cashoutRow['debits'] ?? 0);
+            $balance = $credits = $debits = 0;
+            if (!$routeManagerHome) {
+                $cashinResult = prepared_statements($cashins,'i',[$book['id']]);
+                $cashinRow = $cashinResult ? $cashinResult->fetch_assoc() : ['credits' => 0];
+                $credits = (float)($cashinRow['credits'] ?? 0);
+                $cashoutResult = prepared_statements($cashouts,'i', [$book['id']]);
+                $cashoutRow = $cashoutResult ? $cashoutResult->fetch_assoc() : ['debits' => 0];
+                $debits = (float)($cashoutRow['debits'] ?? 0);
 
-            $balance = $credits - $debits;
+                $balance = $credits - $debits;
+            }
 
             $book['details'] = $book['details'] ?? $book['Details'] ?? '';
             $book['credits'] = $credits;
@@ -1087,7 +1092,7 @@ if (isVerified())
     <!-- ============================================================
          NEW USER QUICK START - ROLE AWARE, NO EXTRA DATABASE TABLES
     ============================================================= -->
-    <?php if ($showBusinessGuide): ?>
+    <?php if ($showBusinessGuide && !$routeManagerHome): ?>
     <section class="kh-start" id="kashhubGettingStarted" data-storage-key="<?=htmlspecialchars($onboardingKey, ENT_QUOTES);?>">
         <div class="kh-start-head">
             <div>
@@ -1200,6 +1205,7 @@ if (isVerified())
     </style>
     <?php endif; ?>
 
+    <?php if (!$routeManagerHome): ?>
     <!-- ============================================================
          SUMMARY
     ============================================================= -->
@@ -1352,6 +1358,8 @@ if (isVerified())
 
 
 
+    <?php endif; ?>
+
     <!-- ============================================================
          BOOKS + GUIDE
     ============================================================= -->
@@ -1363,7 +1371,7 @@ if (isVerified())
              BUSINESS BOOKS
         ========================================================= -->
 
-        <div id="khBusinessBooksColumn" class="<?= $showBusinessGuide ? 'col-xl-8' : 'col-12'; ?> mb-4">
+        <div id="khBusinessBooksColumn" class="<?= $showBusinessGuide && !$routeManagerHome ? 'col-xl-8' : 'col-12'; ?> mb-4">
 
             <div class="business-panel">
 
@@ -1529,6 +1537,7 @@ if (isVerified())
 
 
 
+                                <?php if (!$routeManagerHome): ?>
                                 <!-- BALANCE -->
 
                                 <div class="business-book-balance">
@@ -1553,11 +1562,13 @@ if (isVerified())
 
 
 
+                                <?php endif; ?>
                                 <!-- ACTIONS -->
 
                                 <div class="business-book-actions">
 
 
+                                    <?php if (!$routeManagerHome): ?>
                                     <a
                                         href="
                                             ../dashboard/?bkid=<?=
@@ -1612,6 +1623,20 @@ if (isVerified())
                                     </a>
 
 
+                                    <?php endif; ?>
+                                    <?php if (!$isArchived && (khCanUseAssignedRoutes((int) $book['id'], 'routes.statement')
+                                        || khCanUseAssignedRoutes((int) $book['id'], 'routes.customers.create'))): ?>
+                                        <a class="btn btn-sm btn-outline-primary btn-flat"
+                                            href="../books/my_routes.php?bkid=<?=rawurlencode((string) encryptor('encrypt', $book['id']));?>">
+                                            My routes
+                                        </a>
+                                    <?php endif; ?>
+                                    <?php if (!$isArchived && khCanUseAssignedRoutes((int) $book['id'], 'routes.sales')): ?>
+                                        <a class="btn btn-sm btn-outline-success btn-flat"
+                                            href="../books/sale.php?bkid=<?=rawurlencode((string) encryptor('encrypt', $book['id']));?>">
+                                            Sales point
+                                        </a>
+                                    <?php endif; ?>
                                     <?php if ($isVerifiedBusinessOwner): ?>
                                         <button type="button" class="btn btn-sm btn-outline-primary btn-flat kh-book-action"
                                             data-action="edit"
@@ -1721,7 +1746,7 @@ if (isVerified())
              GETTING AROUND
         ========================================================= -->
 
-        <?php if ($showBusinessGuide): ?>
+        <?php if ($showBusinessGuide && !$routeManagerHome): ?>
         <div class="col-xl-4 mb-4" id="khGettingAround">
 
             <div class="business-panel">
@@ -1901,7 +1926,7 @@ if (isVerified())
 <!-- ================================================================
      QUICK START TOUR - KASHHUB CUSTOM CENTRAL MODAL
 ================================================================ -->
-<?php if ($showBusinessGuide): ?>
+<?php if ($showBusinessGuide && !$routeManagerHome): ?>
 <div class="p-0 bg-white central-modal absolute border shadow kh-tour-modal" id="khOnboardingTour" role="dialog" aria-modal="true" aria-labelledby="khTourTitle">
     <div class="central-modal-header bg-success">
         <h3 class="central-modal-title text-white" id="khTourTitle">Welcome to KashHub</h3>
