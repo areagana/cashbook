@@ -155,6 +155,7 @@
                     <div class="kh-cashbar"><div><h5><i class="fas fa-exchange-alt mr-1 text-primary"></i> Today's Cashbook</h5><small>Record money coming in or going out</small>
                 </div>
                 <div class="kh-cash-actions">
+                    <?php if ($canCreate): ?><a class="btn btn-success" href="sale.php?bkid=<?=rawurlencode((string) request('bkid'));?>">New sale</a><?php endif; ?>
                     <?php if($canCreate):?><button class="btn btn-success cash-in btn-click" data-title="add cashin" data-section="cashin"><i class="fas fa-arrow-down"></i> CASH IN</button>
                     <button class="btn btn-danger cash-out btn-click" data-title="add cashout" data-section="cashout"><i class="fas fa-arrow-up"></i> CASH OUT</button>
                     <?php endif; if($canReport):?><a href="../report/?bkid=<?=encryptor('encrypt',$book->id);?>" class="btn btn-outline-secondary report-btn"><i class="fas fa-file-alt"></i> REPORT</a>
@@ -349,6 +350,7 @@
                 </div>
             </div>
             
+            <?php require __DIR__ . '/sale_panel.php'; ?>
             </div><!-- /.kh-book-page -->
 
             <!-- side modal for a cash in -->

@@ -1,4 +1,8 @@
 <?php
+$khSaleCatalog = __DIR__ . '/../books/item_sale_catalog.php';
+if (is_file($khSaleCatalog)) {
+    require_once $khSaleCatalog;
+}
 /**
  * KashHub Business Types v2 navigation integration.
  * The module must be installed alongside the application before links appear.
@@ -286,6 +290,15 @@ if (!function_exists('khNavFeatureEnabled')) {
                     </a>
 
                 </li>
+                <?php endif; ?>
+
+                <?php if (function_exists('khSaleCanManagePrices') && khSaleCanManagePrices((int) $book->id)): ?>
+                    <li class="sidebar-item">
+                        <a href="../items/sale_settings.php?bkid=<?=rawurlencode($bsid);?>" class="sidebar-link">
+                            <i class="fa fa-tags" aria-hidden="true"></i>
+                            <span>Item Prices &amp; Codes</span>
+                        </a>
+                    </li>
                 <?php endif; ?>
 
                 <!-- PURCHASES -->
@@ -758,6 +771,15 @@ if (!function_exists('khNavFeatureEnabled')) {
                     </a>
 
                 </li>
+                <?php endif; ?>
+
+                <?php if (function_exists('khSaleCanManagePrices') && khSaleCanManagePrices((int) $book->id)): ?>
+                    <li class="sidebar-item">
+                        <a href="../../items/sale_settings.php?bkid=<?=rawurlencode($bsid);?>" class="sidebar-link">
+                            <i class="fa fa-tags" aria-hidden="true"></i>
+                            <span>Item Prices &amp; Codes</span>
+                        </a>
+                    </li>
                 <?php endif; ?>
 
                 <!-- PURCHASES -->

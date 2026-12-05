@@ -1157,6 +1157,19 @@ if (isVerified())
                         <label for="khEditBookDetails">Book details</label>
                         <textarea id="khEditBookDetails" class="form-control" name="book_details" rows="3"></textarea>
                     </div>
+                    <div id="khBookInventoryField" class="form-group" hidden>
+                        <label for="khEditBookInventory">Inventory policy</label>
+                        <select id="khEditBookInventory" class="form-control" name="book_inventory_mode"
+                            aria-describedby="khBookInventoryHelp" disabled>
+                            <option value="inherit">Use business default</option>
+                            <option value="1">Production</option>
+                            <option value="0">Trading stock (retail and wholesale)</option>
+                        </select>
+                        <small id="khBookInventoryHelp" class="form-text text-muted">
+                            Production uses raw materials for purchases and products for sales.
+                            Trading stock allows active items for both.
+                        </small>
+                    </div>
                     <div id="khBookPasswordField" class="form-group mb-0" hidden>
                         <label for="khBookEditPassword">Confirm with your password</label>
                         <input id="khBookEditPassword" class="form-control" type="password" name="owner_password" autocomplete="current-password">
@@ -1605,7 +1618,9 @@ if (isVerified())
                                             data-has-records="<?= $hasRecords ? '1' : '0'; ?>"
                                             data-id="<?= (int)$book['id']; ?>"
                                             data-name="<?= htmlspecialchars($book['name'], ENT_QUOTES, 'UTF-8'); ?>"
-                                            data-details="<?= htmlspecialchars($book['details'], ENT_QUOTES, 'UTF-8'); ?>">
+                                            data-details="<?= htmlspecialchars($book['details'], ENT_QUOTES, 'UTF-8'); ?>"
+                                            data-inventory-ready="<?= array_key_exists('inventory_uses_production', $book) ? '1' : '0'; ?>"
+                                            data-inventory-mode="<?= isset($book['inventory_uses_production']) ? (int) $book['inventory_uses_production'] : 'inherit'; ?>">
                                             <i class="fa fa-edit"></i> Edit
                                         </button>
                                         <?php if ($isArchived || !$hasRecords || $archiveAvailable): ?>
@@ -2256,6 +2271,8 @@ document.addEventListener(
             const submit = document.getElementById('khManageBookSubmit');
             const passwordField = document.getElementById('khBookPasswordField');
             const password = form.elements.namedItem('owner_password');
+            const inventoryField = document.getElementById('khBookInventoryField');
+            const inventoryMode = form.elements.namedItem('book_inventory_mode');
 
             document.querySelectorAll('.kh-book-action').forEach(function (button) {
                 button.addEventListener('click', function () {
@@ -2274,6 +2291,9 @@ document.addEventListener(
                     form.elements.namedItem('manageBusinessBook').value = action;
                     form.elements.namedItem('book_title').value = editing ? name : '';
                     form.elements.namedItem('book_details').value = editing ? button.dataset.details : '';
+                    const canSetInventory = editing && button.dataset.inventoryReady === '1';
+                    inventoryField.hidden = inventoryMode.disabled = !canSetInventory;
+                    inventoryMode.value = canSetInventory ? button.dataset.inventoryMode : 'inherit';
                     fields.hidden = fields.disabled = !editing;
                     passwordField.hidden = password.disabled = !needsPassword;
                     password.required = needsPassword;

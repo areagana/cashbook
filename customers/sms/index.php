@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/../../assets/functions.php';
 require_once __DIR__ . '/../../assets/sms_credits.php';
+require_once __DIR__ . '/../../assets/sms_marketing.php';
 
 if (!isVerified()) {
     http_response_code(403);
@@ -17,7 +18,9 @@ if (!$book || !khSmsCanSendFromBook($book)) {
 
 $businessId = (int) $book->business_id;
 $escape = static fn ($value) => htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-$pageUrl = '?bkid=' . rawurlencode($token);
+$marketing = ($_GET['marketing'] ?? '') === '1';
+$bookUrl = '?bkid=' . rawurlencode($token);
+$pageUrl = $bookUrl . ($marketing ? '&marketing=1' : '');
 $gatewayProblem = null;
 try {
     $config = khCustomerSmsGatewayConfig($gatewayProblem);
@@ -78,8 +81,21 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             throw new DomainException('Select an active customer with a valid Uganda phone number.');
         }
 
-        $creditUnits = khSmsSegmentCount($message);
-        $requiredCredits = count($recipients) * $creditUnits;
+        $outgoing = [];
+        $requiredCredits = 0;
+        foreach ($recipients as $number => $customer) {
+            $number = (string) $number;
+            $body = $message;
+            if ($marketing) {
+                if (!khSmsMarketingSubscribed($businessId, $number)) {
+                    throw new DomainException('A selected recipient is no longer subscribed. Refresh the list.');
+                }
+                $body .= "\nUnsubscribe: " . khSmsMarketingUrl($businessId, (int) $customer['id'], $number, false);
+            }
+            $units = khSmsSegmentCount($body);
+            $outgoing[$number] = [$body, $units];
+            $requiredCredits += $units;
+        }
         if (khSmsBalance($businessId) < $requiredCredits) {
             throw new DomainException('This selection needs ' . $requiredCredits . ' SMS credits. Reduce the selection or request more credits.');
         }
@@ -93,12 +109,17 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 continue;
             }
 
+            if ($marketing && !khSmsMarketingSubscribed($businessId, (string) $number)) {
+                $unsent[] = (string) $customer['name'] . ' (unsubscribed)';
+                continue;
+            }
+            [$body, $creditUnits] = $outgoing[$number];
             // The same submitted form can reserve each destination only once.
             $recipientKey = hash('sha256', $requestKey . ':' . $bookId . ':' . $number);
             try {
                 $logId = khSmsReserve(
                     $businessId, $bookId, (int) auth()->id, $recipientKey,
-                    $customer, (string) $number, $message, $creditUnits
+                    $customer, (string) $number, $body, $creditUnits
                 );
             } catch (mysqli_sql_exception $error) {
                 if ($error->getCode() !== 1062) {
@@ -113,7 +134,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             }
 
             try {
-                [$status, $reference] = khCustomerSmsSend($config, (string) $number, $message);
+                [$status, $reference] = khCustomerSmsSend($config, (string) $number, $body);
             } catch (Throwable $error) {
                 error_log('KashHub customer SMS gateway error for log ' . $logId);
                 [$status, $reference] = ['unknown', null];
@@ -181,6 +202,28 @@ try {
     error_log('KashHub customer SMS data error code: ' . (int) $error->getCode());
 }
 $customers = array_filter($customers, static fn ($customer) => khCustomerSmsPhone((string) $customer['contact']) !== null);
+$inviteLinks = [];
+if ($marketing && $ready) {
+    try {
+        $activeSubscriptions = prepared_statements(
+            'SELECT phone FROM cashbook_sms_subscriptions WHERE business_id=? AND subscribed=1',
+            'i', [$businessId]
+        )->fetch_all(MYSQLI_ASSOC);
+        $subscribedPhones = array_fill_keys(array_column($activeSubscriptions, 'phone'), true);
+        $subscribers = [];
+        foreach ($customers as $customer) {
+            $phone = khCustomerSmsPhone((string) $customer['contact']);
+            if (isset($subscribedPhones[$phone])) {
+                $subscribers[] = $customer;
+            } else {
+                $inviteLinks[] = [$customer['name'], khSmsMarketingUrl($businessId, (int) $customer['id'], $phone, true)];
+            }
+        }
+        $customers = $subscribers;
+    } catch (Throwable $error) {
+        $ready = false;
+    }
+}
 $statusLabels = ['pending' => 'Awaiting confirmation', 'accepted' => 'Accepted by gateway',
     'failed' => 'Rejected by gateway', 'unknown' => 'Unconfirmed'];
 
@@ -217,11 +260,28 @@ pageHeaderLevel2('Customer SMS');
             <p class="text-muted mb-0"><?=$escape($book->name);?></p>
         </div>
         <nav class="d-flex flex-wrap" aria-label="SMS navigation">
-            <a class="btn btn-sm btn-outline-secondary mr-2 mb-1" href="../../books/<?=$escape($pageUrl);?>">Back to book</a>
+            <a class="btn btn-sm btn-outline-secondary mr-2 mb-1" href="../../books/<?=$escape($bookUrl);?>">Back to book</a>
             <a class="btn btn-sm btn-outline-primary mb-1" href="dashboard.php?business_id=<?=$businessId;?>&amp;return_book=<?=$bookId;?>">SMS dashboard and credits</a>
         </nav>
     </header>
 
+    <nav class="mb-3" aria-label="Message type">
+        <a class="btn btn-sm btn-outline-secondary" href="<?=$escape($bookUrl);?>">Customer SMS</a>
+        <a class="btn btn-sm btn-outline-success" href="<?=$escape($bookUrl . '&marketing=1');?>">Marketing SMS</a>
+    </nav>
+    <?php if ($marketing && $ready && $inviteLinks): ?>
+        <details class="kh-sms-card p-3 mb-3">
+            <summary>Subscription invitation links</summary>
+            <p class="small text-muted mt-2">Share each link privately with the named customer. Invitation links expire after seven days.</p>
+            <div style="max-height:14rem;overflow:auto;">
+                <?php foreach ($inviteLinks as [$name, $link]): ?>
+                    <label class="d-block small mb-2"><?=$escape($name);?>
+                        <input class="form-control form-control-sm" readonly value="<?=$escape($link);?>">
+                    </label>
+                <?php endforeach; ?>
+            </div>
+        </details>
+    <?php endif; ?>
     <?php if ($ready): ?>
         <div class="kh-sms-summary mb-3">
             <div class="kh-sms-stat kh-sms-stat-credit">
@@ -249,12 +309,13 @@ pageHeaderLevel2('Customer SMS');
     <?php elseif ($balance <= 0): ?>
         <div class="alert alert-info">This business is out of SMS credits. <a href="dashboard.php?business_id=<?=$businessId;?>&amp;return_book=<?=$bookId;?>#sms-purchase">Request SMS credits</a>.</div>
     <?php elseif (!$customers): ?>
-        <div class="alert alert-info">Add a valid Uganda phone number to an active customer in this book.</div>
+        <div class="alert alert-info"><?=$marketing ? 'No active customers in this book have subscribed yet.' : 'Add a valid Uganda phone number to an active customer in this book.';?></div>
     <?php else: ?>
         <form id="customer-sms-form" class="kh-sms-card p-3 mb-4" method="post" action="<?=$escape($pageUrl);?>">
             <input type="hidden" name="csrf" value="<?=$escape($_SESSION['kh_customer_sms_csrf']);?>">
             <input type="hidden" name="request_key" value="<?=bin2hex(random_bytes(32));?>">
-            <h2 class="h5 mb-3">Compose SMS</h2>
+            <h2 class="h5 mb-3"><?=$marketing ? 'Compose marketing SMS' : 'Compose SMS';?></h2>
+            <?php if ($marketing): ?><p class="small text-muted">An unsubscribe link is added to each message and included in its SMS credit cost.</p><?php endif; ?>
             <div class="kh-sms-compose">
                 <fieldset class="mb-0">
                     <legend class="h6">Recipients</legend>

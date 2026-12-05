@@ -3,6 +3,11 @@
     $khPurchaseJson = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
         && ($_POST['action'] ?? '') === 'SaveForm'
         && ($_POST['form'] ?? '') === 'newPurchaseSave';
+    $khBatchSaleJson = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+        && ($_POST['action'] ?? '') === 'SaveForm' && ($_POST['form'] ?? '') === 'newBatchSale';
+    $khItemEntryJson = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+        && ($_POST['action'] ?? '') === 'SaveForm' && ($_POST['form'] ?? '') === 'newItemSave';
+    $khPurchaseJson = $khPurchaseJson || $khBatchSaleJson || $khItemEntryJson;
     if ($khPurchaseJson) {
         $khPurchaseBufferLevel = ob_get_level();
         ob_start();
@@ -22,11 +27,34 @@
         echo json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
         exit;
     }
+    function khConfirmBatchSale(int $bookId, int $batchId, int $itemCount, bool $alreadySaved = false): void {
+        $_SESSION['kh_batch_sale_confirmation'][$bookId] = [
+            'batch_id' => $batchId,
+            'item_count' => $itemCount,
+            'already_saved' => $alreadySaved,
+        ];
+        khPurchaseRespond([
+            'success' => true,
+            'message' => $alreadySaved ? 'This sale was already saved.' : 'Sale saved successfully.',
+        ]);
+    }
+
+    if ($khBatchSaleJson) {
+        $khBatchSaleStage = 'loading the sale handler';
+        register_shutdown_function(static function () use (&$khBatchSaleStage): void {
+            $error = error_get_last();
+            if ($error && in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR], true)) {
+                khPurchaseRespond(['success'=>false,'uncertain'=>true,
+                    'message'=>'PHP stopped while ' . $khBatchSaleStage . '. Check Recent multi-item sales before retrying. The PHP error log has the details.'], 500);
+            }
+        });
+    }
+
     // Effective selling rate for the existing integer transaction/receipt schema.
     function khSaleStoredRate(string $type, float $amount, float $quantity): ?int {
         if (!in_array($type, ['cash_sale', 'credit_sale'], true)) return null;
-        if (!is_finite($quantity) || $quantity < 0 || $quantity > 2147483647 || abs($quantity-round($quantity)) > 0.000001) {
-            throw new DomainException('Sale quantity must be a non-negative whole number under the current schema.');
+        if (!is_finite($quantity) || $quantity < 0 || $quantity > 2147483647 || abs($quantity-round($quantity,2)) > 0.000001) {
+            throw new DomainException('Sale quantity must be non-negative and use up to two decimal places.');
         }
         if ($quantity == 0) return null;
         $rate = $amount / $quantity;
@@ -38,6 +66,7 @@
     // session_start();
     error_reporting(E_ALL);
     require_once(__dir__.'/../../assets/functions.php');
+    require_once __DIR__ . '/../item_sale_catalog.php';
     // Financial Health Phase 5B: transactions are reviewed by financial_health.
     // Do not auto-post journals here until source mappings and edit/delete reversals are verified.
 
@@ -50,6 +79,14 @@
     use PhpOffice\PhpSpreadsheet\Style\Border;
     use PhpOffice\PhpSpreadsheet\Style\Fill;
     use PhpOffice\PhpSpreadsheet\Style\NumberFormat;
+
+    if ($khItemEntryJson && !isVerified()) {
+        khPurchaseRespond(['success'=>false,'message'=>'Sign in again before saving the item.'],403);
+    }
+
+    if ($khBatchSaleJson && !isVerified()) {
+        khPurchaseRespond(['success'=>false,'message'=>'Sign in again before saving the sale.'],403);
+    }
 
     if(isVerified())
     {
@@ -195,10 +232,25 @@
                         unset($_SESSION['kh_book_edit_password_attempts']);
                     }
 
-                    prepared_statements(
-                        'UPDATE cashbook_books SET name=?, details=? WHERE id=? AND business_id=?',
-                        'ssii', [$name, $details, $bookId, $businessId]
-                    );
+                    $inventoryMode = $_POST['book_inventory_mode'] ?? null;
+                    if ($inventoryMode !== null) {
+                        if (!in_array($inventoryMode, ['inherit', '0', '1'], true)) {
+                            throw new InvalidArgumentException('Select a valid inventory policy.');
+                        }
+                        if (!array_key_exists('inventory_uses_production', $book)) {
+                            throw new DomainException('Run the book inventory policy database migration before changing this setting.');
+                        }
+                        $usesProduction = $inventoryMode === 'inherit' ? null : (int) $inventoryMode;
+                        prepared_statements(
+                            'UPDATE cashbook_books SET name=?, details=?, inventory_uses_production=? WHERE id=? AND business_id=?',
+                            'ssiii', [$name, $details, $usesProduction, $bookId, $businessId]
+                        );
+                    } else {
+                        prepared_statements(
+                            'UPDATE cashbook_books SET name=?, details=? WHERE id=? AND business_id=?',
+                            'ssii', [$name, $details, $bookId, $businessId]
+                        );
+                    }
                     $success = 'Book details updated successfully.';
                 } elseif ($operation === 'archive' || $operation === 'restore') {
                     if (!array_key_exists('archived_at', $book)) {
@@ -232,7 +284,7 @@
                     throw new InvalidArgumentException('Unknown book action.');
                 }
 
-                $server->commit();
+                if (!$server->commit()) throw new RuntimeException('Unable to commit book changes.');
                 $_SESSION['success'] = $success;
             } catch (Throwable $error) {
                 $server->rollback();
@@ -286,6 +338,9 @@
                         ? (khCan('purchases.edit', $purchaseBookId) || khCan('transactions.edit', $purchaseBookId))
                         : (khCan('purchases.create', $purchaseBookId) || khCan('transactions.create', $purchaseBookId));
                     if (!$purchaseAllowed) { khPurchaseRespond(['success'=>false,'message'=>'Purchase save denied for this book.'],403); }
+                }
+                if ($form === 'newBatchSale' && (!$khBatchSaleJson || !khCan('transactions.create', (int) request('book_id')))) {
+                    khPurchaseRespond(['success'=>false,'message'=>'Sale access denied for this book.'],403);
                 }
                 $newForms = ['newCashinSave','newCashoutSave'];
                 $editForms = ['editCashinSave','editCashoutSave'];
@@ -374,83 +429,70 @@
                                     <?php
                                 break;
                             case 'item':
-                                    ?>
-                                        <form id='newItemForm' method="post">
-                                            <div class="row mx-1">
-                                                <input type="hidden" name="book_id" value="<?=$bkid;?>">
-                                                <input type="hidden" name="form" value='newItemSave'>
-                                                <input type="hidden" name="action" value='SaveForm'>
-                                                <div class="col-md-3 p-2">
-                                                    <label for="item_name">NAME:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="item_name" id="item_name" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="item_units">Units:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="item_units" id="item_units" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="item_details">DETAILS:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="item_details" id="item_details" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="roww mx-1">
-                                                <div class="col p-2">
-                                                    <button type='submit' class="btn btn-flat btn-primary right saveItem">Save</button>
-                                                </div>
-                                            </div>
-                                        </form>
-                                    <?php
-                                break;
                             case 'item-edit':
-                                $id = request('item_id');
-                                $item = itemFind($id);
-                                    ?>
-                                        <form id='newItemForm' method="post">
-                                            <div class="row mx-1">
-                                                <input type="hidden" name="book_id" value="<?=$bkid;?>">
-                                                <input type="hidden" name="item_id" value="<?=$id;?>">
-                                                <input type="hidden" name="form" value='newItemSave'>
-                                                <input type="hidden" name="action" value='SaveForm'>
-                                                <div class="col-md-3 p-2">
-                                                    <label for="item_name">NAME:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="item_name" value="<?=$item->name;?>" id="item_name" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="item_units">Units:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="item_units" value="<?=$item->units;?>" id="item_units" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="row mx-1">
-                                                <div class="col-md-3 p-2">
-                                                    <label for="item_details">DETAILS:</label>
-                                                </div>
-                                                <div class="col p-2">
-                                                    <input type="text" name="item_details" value="<?=$item->details;?>" id="item_details" class="form-control">
-                                                </div>
-                                            </div>
-                                            <div class="roww mx-1">
-                                                <div class="col p-2">
-                                                    <button type='submit' class="btn btn-flat btn-primary right saveItem">Save</button>
-                                                </div>
-                                            </div>
-                                        </form>
-                                    <?php
+                                require_once __DIR__ . '/../item_sale_catalog.php';
+                                $_SESSION['kh_item_entry_csrf'] ??= bin2hex(random_bytes(32));
+                                $itemSaleFields = khSaleCanManagePrices((int) $bkid)
+                                    && !array_diff(['item_code', 'barcode'], khSaleCatalogColumns());
+                                $productionItems = khUsesProductionItems((int) $bkid);
+                                $itemSaleValues = [];
+                                $editingItem = $category === 'item-edit';
+                                if ($editingItem) {
+                                    $id = (int) request('item_id');
+                                    $itemSaleValues = prepared_statements(
+                                        'SELECT * FROM cashbook_items WHERE id=? AND book_id=? AND archived_at IS NULL',
+                                        'ii', [$id, (int) $bkid]
+                                    )->fetch_assoc();
+                                    if (!$itemSaleValues) {
+                                        http_response_code(404);
+                                        exit('Item not found in this book.');
+                                    }
+                                }
+                                $itemEscape = static fn ($value) => htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+                                ?>
+                                <form id="newItemForm" method="post">
+                                    <input type="hidden" name="book_id" value="<?=(int) $bkid;?>">
+                                    <?php if ($editingItem): ?><input type="hidden" name="item_id" value="<?=$id;?>"><?php endif; ?>
+                                    <input type="hidden" name="form" value="newItemSave">
+                                    <input type="hidden" name="action" value="SaveForm">
+                                    <input type="hidden" name="item_csrf" value="<?=$itemEscape($_SESSION['kh_item_entry_csrf']);?>">
+
+                                    <fieldset class="border rounded p-3 mx-2 mb-2">
+                                        <legend class="h6 w-auto px-2">Item details</legend>
+                                        <?php if ($productionItems): ?>
+                                        <div class="form-group">
+                                            <label for="item_kind">Item type</label>
+                                            <select class="form-control" id="item_kind" name="item_kind" required
+                                                    onchange="const price=this.form.elements.namedItem('sale_price'); if(price){price.disabled=this.value!=='product';}">
+                                                <option value="">Select item type</option>
+                                                <option value="raw_material" <?=($itemSaleValues['item_kind'] ?? '') === 'raw_material' ? 'selected' : '';?>>Raw material</option>
+                                                <option value="product" <?=($itemSaleValues['item_kind'] ?? '') === 'product' ? 'selected' : '';?>>Product</option>
+                                            </select>
+                                        </div>
+                                        <?php endif; ?>
+                                        <div class="form-group">
+                                            <label for="item_name">Name</label>
+                                            <input class="form-control" id="item_name" name="item_name" type="text"
+                                                   value="<?=$itemEscape($itemSaleValues['name'] ?? '');?>" required>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="item_units">Units</label>
+                                            <input class="form-control" id="item_units" name="item_units" type="text"
+                                                   value="<?=$itemEscape($itemSaleValues['units'] ?? '');?>">
+                                        </div>
+                                        <div class="form-group mb-0">
+                                            <label for="item_details">Details</label>
+                                            <input class="form-control" id="item_details" name="item_details" type="text"
+                                                   value="<?=$itemEscape($itemSaleValues['details'] ?? $itemSaleValues['Details'] ?? '');?>">
+                                        </div>
+                                    </fieldset>
+
+                                    <?php require __DIR__ . '/../../items/sale_fields.php'; ?>
+                                    <div class="d-flex justify-content-end mx-2 p-2">
+                                        <button type="submit" class="btn btn-flat btn-primary saveItem">Save</button>
+                                    </div>
+                                </form>
+                                <?php
                                 break;
                             case 'customer':
                                     ?>
@@ -1390,8 +1432,12 @@
                                                     <label for="customer_id">ITEM:</label>
                                                 </div>
                                                 <?php
-                                                    $sql = "SELECT * FROM cashbook_items WHERE book_id = ?";
-                                                    $res = prepared_statements($sql,'i',[$bkid]);
+                                                    $existingItemId = (int) ($purchaseEdit['item_id'] ?? 0);
+                                                    $productionItems = khUsesProductionItems((int) $bkid);
+                                                    $sql = "SELECT * FROM cashbook_items WHERE book_id=? AND
+                                                           ((archived_at IS NULL" . ($productionItems ? " AND item_kind='raw_material'" : '') . ")
+                                                           OR id=?) ORDER BY name,id";
+                                                    $res = prepared_statements($sql, 'ii', [$bkid, $existingItemId]);
                                                 ?>
                                                 <div class="col p-2">
                                                     <select name="item_id" id="item_id" class="form-control search-select">
@@ -1512,25 +1558,141 @@
                                 }
                             break;
                         case 'newItemSave':
-                                $book_id = request('book_id');
-                                $details = request('item_details');
-                                $name = request('item_name');
-                                $units = request('item_units');
-                                $user_id = auth()->id;
-                                $item_id = request('item_id') ?? "";
-
-                                // ssave the content
-                                if(empty($item_id))
-                                {
-                                    $sql = "INSERT INTO cashbook_items SET name = ?,book_id = ?, details = ?,units=?,user_id=?";
-                                    prepared_statements($sql,'sissi',[$name,$book_id,$details,$units,$user_id]);
-                                }else{
-                                    $sql = "UPDATE cashbook_items SET name = ?, details = ?,units=?,user_id=? WHERE id = ?";
-                                    prepared_statements($sql,'sssii',[$name,$details,$units,$user_id,$item_id]);
+                            if (!$khItemEntryJson) {
+                                khPurchaseRespond(['success'=>false,'message'=>'Submit the item form using POST.'],405);
+                            }
+                            $itemSaveStage = 'checking permissions';
+                            try {
+                                require_once __DIR__ . '/../item_sale_catalog.php';
+                                $bookId = (int) ($_POST['book_id'] ?? 0);
+                                $itemId = (int) ($_POST['item_id'] ?? 0);
+                                $actorId = (int) auth()->id;
+                                $canManagePrices = khSaleCanManagePrices($bookId);
+                                if ($bookId <= 0 || (!$canManagePrices && !(khCan('items.view', $bookId)
+                                    && hasRole(['owner','partner'])))) {
+                                    khPurchaseRespond(['success'=>false,'message'=>'You do not have item editing access for this book.'],403);
                                 }
-                                $_SESSION['success'] = 'Item Saved';
+                                $csrf = $_POST['item_csrf'] ?? null;
+                                if (!is_string($csrf) || empty($_SESSION['kh_item_entry_csrf'])
+                                    || !hash_equals($_SESSION['kh_item_entry_csrf'], $csrf)) {
+                                    throw new DomainException('Reopen the item form before saving.');
+                                }
 
-                            break;
+                                $name = $_POST['item_name'] ?? '';
+                                $units = $_POST['item_units'] ?? '';
+                                $details = $_POST['item_details'] ?? '';
+                                if (!is_string($name) || trim($name) === '' || !is_string($units) || !is_string($details)) {
+                                    throw new DomainException('Enter a valid item name.');
+                                }
+                                $productionItems = khUsesProductionItems($bookId);
+                                $kind = $productionItems ? ($_POST['item_kind'] ?? '') : null;
+                                if ($productionItems && !in_array($kind, ['raw_material', 'product'], true)) {
+                                    throw new DomainException('Select Raw material or Product.');
+                                }
+                                $hasSaleFields = array_key_exists('sale_price', $_POST)
+                                    || array_key_exists('item_code', $_POST) || array_key_exists('barcode', $_POST);
+                                $newPrice = null;
+                                if ($hasSaleFields) {
+                                    if (!$canManagePrices) {
+                                        khPurchaseRespond(['success'=>false,'message'=>'You do not have access to manage sale settings.'],403);
+                                    }
+                                    $price = $_POST['sale_price'] ?? '';
+                                    $code = $_POST['item_code'] ?? '';
+                                    $barcode = $_POST['barcode'] ?? '';
+                                    if (!is_string($price) || !is_string($code) || !is_string($barcode)
+                                        || strlen($code) > 80 || strlen($barcode) > 80
+                                        || ($price !== '' && (!preg_match('/^\d{1,8}(?:\.\d{1,2})?$/D', $price) || (float) $price <= 0))) {
+                                        throw new DomainException('Enter a valid sale price, item code and barcode.');
+                                    }
+                                    $newPrice = $price === '' ? null : (float) $price;
+                                    if ($kind === 'raw_material' && $newPrice !== null) {
+                                        throw new DomainException('Raw materials cannot have a selling price.');
+                                    }
+                                }
+
+                                $itemSaveStage = 'starting the item transaction';
+                                $server->begin_transaction();
+                                try {
+                                    $oldPrice = null;
+                                    if ($itemId > 0) {
+                                        $item = prepared_statements(
+                                            'SELECT * FROM cashbook_items WHERE id=? AND book_id=? AND archived_at IS NULL FOR UPDATE',
+                                            'ii', [$itemId, $bookId]
+                                        )->fetch_assoc();
+                                        if (!$item) throw new DomainException('Item not found in this book.');
+                                        $oldPrice = (float) ($item['sale_price'] ?? 0) > 0 ? (float) $item['sale_price'] : null;
+                                        if (!$productionItems) $kind = $item['item_kind'];
+                                        $itemSaveStage = 'saving item details and type';
+                                        prepared_statements(
+                                            'UPDATE cashbook_items SET name=?, details=?, units=?, item_kind=?, user_id=? WHERE id=? AND book_id=?',
+                                            'ssssiii', [trim($name), trim($details), trim($units), $kind, $actorId, $itemId, $bookId]
+                                        );
+                                    } else {
+                                        $itemSaveStage = 'creating the item';
+                                        $itemId = prepared_statements(
+                                            'INSERT INTO cashbook_items SET name=?, book_id=?, details=?, units=?, item_kind=?, user_id=?',
+                                            'sisssi', [trim($name), $bookId, trim($details), trim($units), $kind, $actorId]
+                                        );
+                                    }
+
+                                    if ($productionItems && !$hasSaleFields && $kind === 'raw_material' && $oldPrice !== null) {
+                                        if (!$canManagePrices) throw new DomainException('An item price manager must remove the fixed price before this item can become a raw material.');
+                                        $itemSaveStage = 'clearing the raw material price';
+                                        prepared_statements('UPDATE cashbook_items SET sale_price=NULL WHERE id=? AND book_id=?', 'ii', [$itemId, $bookId]);
+                                        $itemSaveStage = 'recording price history';
+                                        prepared_statements(
+                                            'INSERT INTO cashbook_item_price_history (book_id,item_id,changed_by,old_price,new_price) VALUES (?,?,?,?,NULL)',
+                                            'iiid', [$bookId, $itemId, $actorId, $oldPrice]
+                                        );
+                                    }
+                                    if ($hasSaleFields) {
+                                        $itemSaveStage = 'saving the price, code and barcode';
+                                        $storedCode = trim($code);
+                                        $storedBarcode = trim($barcode);
+                                        prepared_statements(
+                                            'UPDATE cashbook_items SET sale_price=?, item_code=?, barcode=? WHERE id=? AND book_id=?',
+                                            'dssii', [$newPrice, $storedCode === '' ? null : $storedCode,
+                                                $storedBarcode === '' ? null : $storedBarcode, $itemId, $bookId]
+                                        );
+                                        if ($oldPrice !== $newPrice) {
+                                            $itemSaveStage = 'recording price history';
+                                            prepared_statements(
+                                                'INSERT INTO cashbook_item_price_history (book_id,item_id,changed_by,old_price,new_price) VALUES (?,?,?,?,?)',
+                                                'iiidd', [$bookId, $itemId, $actorId, $oldPrice, $newPrice]
+                                            );
+                                        }
+                                    }
+                                    $itemSaveStage = 'committing the item';
+                                    if (!$server->commit()) {
+                                        throw new RuntimeException('Item commit failed.');
+                                    }
+                                } catch (Throwable $error) {
+                                    $server->rollback();
+                                    throw $error;
+                                }
+                                $_SESSION['success'] = 'Item saved.';
+                                khPurchaseRespond(['success'=>true,'message'=>'Item saved.']);
+                            } catch (Throwable $error) {
+                                if ($error instanceof DomainException) {
+                                    khPurchaseRespond(['success'=>false,'message'=>$error->getMessage()],422);
+                                }
+                                $code = (int) $error->getCode();
+                                $reference = bin2hex(random_bytes(4));
+                                error_log('KashHub item save [' . $reference . '] while ' . $itemSaveStage
+                                    . ' (' . $code . '): ' . $error->getMessage());
+                                $hint = match ($code) {
+                                    1054, 1146 => 'A column or table is missing in the database used by this page.',
+                                    1062 => 'A value conflicts with an existing record.',
+                                    1264, 1406 => 'A value exceeds the size allowed by the database.',
+                                    1048, 1364 => 'The database requires an item value that was not supplied.',
+                                    1267 => 'The database reported a text collation conflict. Check the matching PHP log entry for the affected comparison.',
+                                    1265, 1366 => 'The database rejected an item value or its format.',
+                                    1205, 1213 => 'The item was locked by another operation. Try again.',
+                                    default => 'Check the PHP error log for the matching reference.',
+                                };
+                                khPurchaseRespond(['success'=>false,'message'=>'Item save stopped while ' . $itemSaveStage
+                                    . '. ' . $hint . ' Reference: ' . $reference . ($code ? ' (code ' . $code . ').' : '.')],422);
+                            }
                         case 'newPaymodeSave':
                                 $book_id = request('book_id');
                                 $details = request('paymode_details');
@@ -1759,7 +1921,10 @@
 
                             break;
 
+                        case 'newBatchSale':
                         case 'newCashinSave':
+                            $isBatchSale = $form === 'newBatchSale';
+                            $khBatchSaleStage = 'validating the sale';
                             // Stock reconciliation is owned by the surrounding cash-in transaction.
                             // Never invoke stockOut()/restoreStockOut() here: they may commit separately.
                             $syncSaleStock = function($book,$transaction,$newItem,$newQty,$actor) use ($server)
@@ -1817,7 +1982,7 @@
                             $amount = round((float)str_replace(',','',(string)request('inamount')),2);
                             $payment_mode = (int)(($_POST['paymode_id'] ?? 0));
                             $date = trim((string)request('created_at'));
-                            if($date === ''){
+                            if(!$isBatchSale && $date === ''){
                                 throw new Exception('Transaction date is required. Please select a date.');
                             }
                             $user_id = (int)auth()->id;
@@ -1828,6 +1993,11 @@
                             $invoice_id = (int)(($_POST['invoice_id'] ?? 0));
                             $creditor_id = (int)(($_POST['creditor_id'] ?? 0));
 
+                            if ($isBatchSale) {
+                                $amount = 1.0; // Batch amounts are validated per line below.
+                                $invoice_id = $creditor_id = 0;
+                            }
+                            $saleLines = $isBatchSale ? [] : [[$item_id, $qty, $amount, $details, null]];
                             try{
                                 if($book_id <= 0 || $category_id <= 0 || $amount <= 0){
                                     throw new Exception('Enter a valid amount, category and business book');
@@ -1851,103 +2021,234 @@
                                     throw new Exception('Invalid transaction date');
                                 }
 
+                                if ($isBatchSale) {
+                                    $token = $_POST['batch_token'] ?? '';
+                                    $rows = $_POST['lines'] ?? null;
+                                    if (!is_string($token) || !preg_match('/^[a-f0-9]{64}$/D', $token)
+                                        || !is_array($rows) || count($rows) < 1 || count($rows) > 50
+                                        || !in_array($type, ['cash_sale', 'credit_sale'], true)) {
+                                        throw new DomainException('Enter between 1 and 50 items for a cash or credit sale.');
+                                    }
+                                    $csrf = $_POST['csrf'] ?? null;
+                                    if (!is_string($csrf) || empty($_SESSION['kh_batch_sale_csrf'])
+                                        || !hash_equals($_SESSION['kh_batch_sale_csrf'], $csrf)) {
+                                        throw new DomainException('Refresh the Books page before submitting the sale.');
+                                    }
+                                    $payloadHash = hash('sha256', serialize([$book_id, $user_id, $type, $category_id, $payment_mode, $date, $customer_id, $rows]));
+                                    $existing = prepared_statements(
+                                        'SELECT id, payload_hash FROM cashbook_sale_batches WHERE request_key=? AND book_id=? AND user_id=?',
+                                        'sii', [$token, $book_id, $user_id]
+                                    )->fetch_assoc();
+                                    if ($existing) {
+                                        if (!hash_equals($existing['payload_hash'], $payloadHash)) {
+                                            throw new DomainException('This sale was already saved. Reload before starting a new one.');
+                                        }
+                                        khConfirmBatchSale($book_id, (int) $existing['id'], count($rows), true);
+                                    }
+                                }
+
+                                $khBatchSaleStage = 'opening the sale transaction';
                                 mysqli_begin_transaction($server);
-                                khFhAssertOpenPeriod($book_id,$date);
-                                khPartyActiveCheck('customers',$book_id,$customer_id,$type==='payment');
-                                khPartyActiveCheck('creditors',$book_id,$creditor_id,$type==='creditorPayment');
+                                if ($isBatchSale) {
+                                    $lineNumber++;
+                                    $khBatchSaleStage = 'checking line ' . $lineNumber;
+                                    khFhAssertOpenPeriod($book_id,$date);
+                                    $batchId = prepared_statements(
+                                        'INSERT INTO cashbook_sale_batches (request_key, payload_hash, book_id, user_id, sale_type, sale_date) VALUES (?,?,?,?,?,?)',
+                                        'ssiiss', [$token, $payloadHash, $book_id, $user_id, $type, $date]
+                                    );
+                                    if (!prepared_statements('SELECT id FROM cashbook_categories WHERE id=? AND book_id=?','ii',[$category_id,$book_id])->num_rows
+                                        || ($type === 'cash_sale' && !prepared_statements('SELECT id FROM cashbook_paymodes WHERE id=? AND book_id=?','ii',[$payment_mode,$book_id])->num_rows)) {
+                                        throw new DomainException('Select a category and, for cash sales, a payment mode from this book.');
+                                    }
+                                    $seenItems = [];
+                                    foreach ($rows as $row) {
+                                        $id = is_array($row) ? filter_var($row['item'] ?? null, FILTER_VALIDATE_INT) : false;
+                                        $rawQuantity = is_array($row) ? ($row['quantity'] ?? '') : '';
+                                        $usesRate = is_array($row) && array_key_exists('rate', $row);
+                                        $value = is_array($row) ? ($usesRate ? $row['rate'] : ($row['amount'] ?? '')) : '';
+                                        if (!$id || $id <= 0 || isset($seenItems[$id]) || !is_string($rawQuantity)
+                                            || !preg_match('/^(?:\d{1,8}(?:\.\d{1,2})?|\.\d{1,2})$/D', $rawQuantity)
+                                            || (float) $rawQuantity <= 0 || !is_string($value)
+                                            || !preg_match('/^\d{1,8}(?:\.\d{1,2})?$/D', $value) || (float) $value <= 0) {
+                                            throw new DomainException('Enter a positive quantity with up to two decimal places and a valid unit rate.');
+                                        }
+                                        $quantityHundredths = (int) round((float) $rawQuantity * 100);
+                                        $quantity = $quantityHundredths / 100.0;
+                                        $cents = (int) round((float) $value * 100);
+                                        if ($usesRate && $cents > intdiv(999999999949, $quantityHundredths)) {
+                                            throw new DomainException('An item amount exceeds UGX 99,999,999.99.');
+                                        }
+                                        $lineCents = $usesRate ? intdiv($cents * $quantityHundredths + 50, 100) : $cents;
+                                        if ($lineCents <= 0) {
+                                            throw new DomainException('The item amount rounds to zero. Check the quantity and rate.');
+                                        }
+                                        $seenItems[$id] = true;
+                                        $item = prepared_statements(
+                                            "SELECT name, sale_price FROM cashbook_items WHERE id=? AND book_id=? AND archived_at IS NULL"
+                                            . (khUsesProductionItems($book_id) ? " AND item_kind='product'" : '') . " FOR UPDATE",
+                                            'ii', [$id, $book_id]
+                                        )->fetch_assoc();
+                                        if (!$item) throw new DomainException(khUsesProductionItems($book_id)
+                                            ? 'Select active products for this sale. Classify unclassified items in Items.'
+                                            : 'Select active items from this book.');
+                                        $lineAmount = $lineCents / 100.0;
+                                        if ((float) $item['sale_price'] > 0 && ($usesRate
+                                            ? (int) round((float) $item['sale_price'] * 100) !== $cents
+                                            : round((float) $item['sale_price'] * $quantity, 2) !== $lineAmount)) {
+                                            throw new DomainException('A fixed item price changed. Reload and check the item amounts.');
+                                        }
+                                        $saleLines[] = [$id, $quantity, $lineAmount, (string) $item['name'], $usesRate ? $cents / 100.0 : round($lineAmount / $quantity, 6)];
+                                    }
+                                }
+                                $lineNumber = 0;
+                                foreach ($saleLines as [$item_id, $qty, $amount, $details, $originalRate]) {
+                                    khFhAssertOpenPeriod($book_id,$date);
+                                    khPartyActiveCheck('customers',$book_id,$customer_id,$type==='payment');
+                                    khPartyActiveCheck('creditors',$book_id,$creditor_id,$type==='creditorPayment');
 
-                                if($customer_id > 0){
-                                    $check = prepared_statements('SELECT id FROM cashbook_customers WHERE id = ? AND book_id = ?','ii',[$customer_id,$book_id]);
-                                    if(!$check || $check->num_rows === 0) throw new Exception('Customer does not belong to this book');
-                                }
-                                if($creditor_id > 0){
-                                    $check = prepared_statements('SELECT id FROM cashbook_creditors WHERE id = ? AND book_id = ?','ii',[$creditor_id,$book_id]);
-                                    if(!$check || $check->num_rows === 0) throw new Exception('Creditor does not belong to this book');
-                                }
-                                if($item_id > 0){
-                                    $check = prepared_statements('SELECT id FROM cashbook_items WHERE id = ? AND book_id = ?','ii',[$item_id,$book_id]);
-                                    if(!$check || $check->num_rows === 0) throw new Exception('Item does not belong to this book');
-                                }
-                                if($invoice_id > 0){
-                                    $check = prepared_statements('SELECT id,customer_id,balance,invoice_no FROM cashbook_invoices WHERE id = ? AND book_id = ? FOR UPDATE','ii',[$invoice_id,$book_id]);
-                                    if(!$check || $check->num_rows === 0) throw new Exception('Invoice not found');
-                                    $invoice = $check->fetch_assoc();
-                                    if((int)$invoice['customer_id'] !== $customer_id) throw new Exception('Invoice belongs to a different customer');
-                                    if($amount > round((float)$invoice['balance'],2)) throw new Exception('Payment exceeds invoice balance');
-                                    $details = $invoice['invoice_no'];
-                                }
+                                    if($customer_id > 0){
+                                        $check = prepared_statements('SELECT id FROM cashbook_customers WHERE id = ? AND book_id = ?','ii',[$customer_id,$book_id]);
+                                        if(!$check || $check->num_rows === 0) throw new Exception('Customer does not belong to this book');
+                                    }
+                                    if($creditor_id > 0){
+                                        $check = prepared_statements('SELECT id FROM cashbook_creditors WHERE id = ? AND book_id = ?','ii',[$creditor_id,$book_id]);
+                                        if(!$check || $check->num_rows === 0) throw new Exception('Creditor does not belong to this book');
+                                    }
+                                    if (!$isBatchSale && $item_id > 0 && in_array($type, ['cash_sale', 'credit_sale'], true)) {
+                                        khRequireSaleItemKind($book_id, $item_id, 'product');
+                                    }
+                                    if($item_id > 0){
+                                        $check = prepared_statements('SELECT id FROM cashbook_items WHERE id = ? AND book_id = ?','ii',[$item_id,$book_id]);
+                                        if(!$check || $check->num_rows === 0) throw new Exception('Item does not belong to this book');
+                                    }
+                                    if($invoice_id > 0){
+                                        $check = prepared_statements('SELECT id,customer_id,balance,invoice_no FROM cashbook_invoices WHERE id = ? AND book_id = ? FOR UPDATE','ii',[$invoice_id,$book_id]);
+                                        if(!$check || $check->num_rows === 0) throw new Exception('Invoice not found');
+                                        $invoice = $check->fetch_assoc();
+                                        if((int)$invoice['customer_id'] !== $customer_id) throw new Exception('Invoice belongs to a different customer');
+                                        if($amount > round((float)$invoice['balance'],2)) throw new Exception('Payment exceeds invoice balance');
+                                        $details = $invoice['invoice_no'];
+                                    }
 
-                                $credit = 0;
-                                $debit = 0;
-                                $creditable = 0;
+                                    $credit = 0;
+                                    $debit = 0;
+                                    $creditable = 0;
 
-                                switch($type){
-                                    case 'cash_sale':
-                                            $credit = $amount;
-                                            $debit = $amount;
-                                            $creditable = $amount;
-                                        break;
-                                    case 'credit_sale':
-                                            $debit = $amount;
-                                            $payment_mode = 0;
-                                        break;
-                                    case 'payment':
-                                    case 'other_income':
-                                    case 'creditorInjection':
-                                            $credit = $amount;
-                                            $creditable = $amount;
-                                        break;
-                                }
+                                    switch($type){
+                                        case 'cash_sale':
+                                                $credit = $amount;
+                                                $debit = $amount;
+                                                $creditable = $amount;
+                                            break;
+                                        case 'credit_sale':
+                                                $debit = $amount;
+                                                $payment_mode = 0;
+                                            break;
+                                        case 'payment':
+                                        case 'other_income':
+                                        case 'creditorInjection':
+                                                $credit = $amount;
+                                                $creditable = $amount;
+                                            break;
+                                    }
 
-                                // Credit sales are receivables, not cash receipts.
-                                $storedRate = khSaleStoredRate($type, $amount, $qty);
-                                $sql = "INSERT INTO cashbook_transactions SET credit_amount = ?,debit_amount = ?,book_id = ?,details = ?,category_id = ?,paymode_id = NULLIF(?,0),created_at = ?,user_id = ?,type = ?,customer_id = NULLIF(?,0),item_id = NULLIF(?,0),quantity = ?,invoice_id = NULLIF(?,0),creditor_id = NULLIF(?,0),rate = ?";
-                                $res = prepared_statements($sql,'ddisiisisiidiii',[$credit,$debit,$book_id,$details,$category_id,$payment_mode,$date,$user_id,$type,$customer_id,$item_id,$qty,$invoice_id,$creditor_id,$storedRate]);
-                                if($res === false) throw new Exception('Failed to save main transaction');
-                                $trans_id = (int)$res;
-                                if($trans_id <= 0) throw new Exception('Could not obtain transaction ID');
+                                    // Credit sales are receivables, not cash receipts.
+                                    $khBatchSaleStage = 'saving transaction line ' . $lineNumber;
+                                    $storedRate = khSaleStoredRate($type, $amount, $qty);
+                                    $sql = "INSERT INTO cashbook_transactions SET credit_amount = ?,debit_amount = ?,book_id = ?,details = ?,category_id = ?,paymode_id = NULLIF(?,0),created_at = ?,user_id = ?,type = ?,customer_id = NULLIF(?,0),item_id = NULLIF(?,0),quantity = ?,invoice_id = NULLIF(?,0),creditor_id = NULLIF(?,0),rate = ?";
+                                    $res = prepared_statements($sql,'ddisiisisiidiii',[$credit,$debit,$book_id,$details,$category_id,$payment_mode,$date,$user_id,$type,$customer_id,$item_id,$qty,$invoice_id,$creditor_id,$storedRate]);
+                                    if($res === false) throw new Exception('Failed to save main transaction');
+                                    $trans_id = (int)$res;
+                                    if($trans_id <= 0) throw new Exception('Could not obtain transaction ID');
 
-                                if($invoice_id > 0){
-                                    $sql = 'UPDATE cashbook_invoices SET paid_amount = COALESCE(paid_amount,0) + ?,balance = COALESCE(balance,0) - ? WHERE id = ? AND book_id = ? AND balance >= ?';
-                                    $res = prepared_statements($sql,'ddiid',[$amount,$amount,$invoice_id,$book_id,$amount]);
-                                    if($res === false) throw new Exception('Failed to update invoice payment');
-                                    // The invoice row was locked and its balance validated above.
-                                }
+                                    if($invoice_id > 0){
+                                        $sql = 'UPDATE cashbook_invoices SET paid_amount = COALESCE(paid_amount,0) + ?,balance = COALESCE(balance,0) - ? WHERE id = ? AND book_id = ? AND balance >= ?';
+                                        $res = prepared_statements($sql,'ddiid',[$amount,$amount,$invoice_id,$book_id,$amount]);
+                                        if($res === false) throw new Exception('Failed to update invoice payment');
+                                        // The invoice row was locked and its balance validated above.
+                                    }
 
-                                if($credit > 0){
-                                    $sql = "INSERT INTO cashbook_cashins SET type = ?,customer_id = NULLIF(?,0),amount = ?,category_id = ?,details = ?,book_id = ?,paymode_id = ?,transaction_id = ?,created_at = ?,user_id = ?,item_id = NULLIF(?,0),quantity = ?,creditor_id = NULLIF(?,0),rate = ?";
-                                    $res = prepared_statements($sql,'sidisiiisiidii',[$type,$customer_id,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$creditor_id,$storedRate]);
-                                    if($res === false) throw new Exception('Failed to save cash-in');
-                                }
+                                    if($credit > 0){
+                                        $sql = "INSERT INTO cashbook_cashins SET type = ?,customer_id = NULLIF(?,0),amount = ?,category_id = ?,details = ?,book_id = ?,paymode_id = ?,transaction_id = ?,created_at = ?,user_id = ?,item_id = NULLIF(?,0),quantity = ?,creditor_id = NULLIF(?,0),rate = ?";
+                                        $res = prepared_statements($sql,'sidisiiisiidii',[$type,$customer_id,$amount,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$creditor_id,$storedRate]);
+                                        if($res === false) throw new Exception('Failed to save cash-in');
+                                    }
 
-                                if($item_id > 0 && $qty > 0 && in_array($type,['cash_sale','credit_sale'],true)){
-                                    $syncSaleStock($book_id,$trans_id,$item_id,$qty,$user_id);
-                                    // Phase 5K.2: value only the NEW stock issue; never invent costs
-                                    // from historical test stock. This runs inside the sale transaction.
-                                    require_once __DIR__.'/../../financial_health/includes/new_sale_cost.php';
-                                    khFhValueNewSaleStock($book_id,$trans_id,$item_id,$qty);
-                                }
+                                    if($item_id > 0 && $qty > 0 && in_array($type,['cash_sale','credit_sale'],true)){
+                                        $khBatchSaleStage = 'updating stock for line ' . $lineNumber;
+                                        $syncSaleStock($book_id,$trans_id,$item_id,$qty,$user_id);
+                                        // Phase 5K.2: value only the NEW stock issue; never invent costs
+                                        // from historical test stock. This runs inside the sale transaction.
+                                        require_once __DIR__.'/../../financial_health/includes/new_sale_cost.php';
+                                        khFhValueNewSaleStock($book_id,$trans_id,$item_id,$qty);
+                                    }
                                 
-                                // error_log("CUSTOMER LEDGER DEBUG: transaction={$trans_id}, customer={$customer_id}, type={$type}, credit={$creditable}, debit={$debit}");
-                                if($customer_id > 0){
-                                    $res = customerLedgerUpdate($customer_id,$creditable,$debit,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type);
-                                    if($res === false) throw new Exception('Failed to update customer ledger');
-                                }
-                                if($creditor_id > 0){
-                                    $res = creditorLedgerUpdate($creditor_id,$creditable,$debit,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type);
-                                    if($res === false) throw new Exception('Failed to update creditor ledger');
-                                }
+                                    // error_log("CUSTOMER LEDGER DEBUG: transaction={$trans_id}, customer={$customer_id}, type={$type}, credit={$creditable}, debit={$debit}");
+                                    if($customer_id > 0){
+                                        $khBatchSaleStage = 'updating the customer ledger for line ' . $lineNumber;
+                                        $res = customerLedgerUpdate($customer_id,$creditable,$debit,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type);
+                                        if($res === false) throw new Exception('Failed to update customer ledger');
+                                    }
+                                    if($creditor_id > 0){
+                                        $res = creditorLedgerUpdate($creditor_id,$creditable,$debit,$category_id,$details,$book_id,$payment_mode,$trans_id,$date,$user_id,$item_id,$qty,$type);
+                                        if($res === false) throw new Exception('Failed to update creditor ledger');
+                                    }
 
-                                // Phase 5B: build a linked, balanced DRAFT inside the
-                                // existing cash-in transaction; failure rolls back both.
-                                require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
-                                khFhDraftNewCashin($book_id, $trans_id, $user_id);
+                                    // Phase 5B: build a linked, balanced DRAFT inside the
+                                    // existing cash-in transaction; failure rolls back both.
+                                    require_once __DIR__.'/../../financial_health/includes/transaction_journal.php';
+                                    $khBatchSaleStage = 'drafting the journal for line ' . $lineNumber;
+                                    khFhDraftNewCashin($book_id, $trans_id, $user_id);
+                                    if ($isBatchSale) {
+                                        $khBatchSaleStage = 'recording the original details for line ' . $lineNumber;
+                                        prepared_statements(
+                                            'INSERT INTO cashbook_sale_batch_lines (batch_id, transaction_id, item_id, item_name, quantity, rate, amount) VALUES (?,?,?,?,?,?,?)',
+                                            'iiisddd', [$batchId, $trans_id, $item_id, $details, $qty, $originalRate, $amount]
+                                        );
+                                    }
 
-                                mysqli_commit($server);
+
+                                }
+                                $khBatchSaleStage = 'committing the sale';
+                                if (!mysqli_commit($server)) {
+                                    throw new RuntimeException('Unable to commit sale.');
+                                }
+                                if ($isBatchSale) {
+                                    khConfirmBatchSale($book_id, (int) $batchId, count($saleLines));
+                                }
                                 $_SESSION['success'] = 'Transaction saved successfully';
                             }catch(Throwable $e){
+                                if ($isBatchSale) {
+                                    try {
+                                        mysqli_rollback($server);
+                                    } catch (Throwable $rollbackError) {
+                                        error_log('KashHub batch sale rollback failed: ' . $rollbackError->getMessage());
+                                    }
+                                    if ((int) $e->getCode() === 1062 && isset($payloadHash)) {
+                                        try {
+                                            $existing = prepared_statements(
+                                                'SELECT id, payload_hash FROM cashbook_sale_batches WHERE request_key=? AND book_id=? AND user_id=?',
+                                                'sii', [$token, $book_id, $user_id]
+                                            )->fetch_assoc();
+                                            if ($existing && hash_equals($existing['payload_hash'], $payloadHash)) {
+                                                khConfirmBatchSale($book_id, (int) $existing['id'], count($rows), true);
+                                            }
+                                        } catch (Throwable $lookupError) {
+                                            error_log('KashHub batch sale retry lookup failed: ' . $lookupError->getMessage());
+                                        }
+                                    }
+                                    $code = (int) $e->getCode();
+                                    error_log('KashHub batch sale while ' . $khBatchSaleStage . ': ' . $e->getMessage());
+                                    $uncertain = $khBatchSaleStage === 'committing the sale' || in_array($code,[2006,2013],true);
+                                    $message = $e instanceof DomainException ? $e->getMessage()
+                                        : 'Sale save stopped while ' . $khBatchSaleStage . '. Check the PHP error log for details.';
+                                    if (in_array($code, [1054, 1146], true)) {
+                                        $message .= ' Verify that the latest KashHub database migration has run.';
+                                    }
+                                    khPurchaseRespond(['success'=>false,'uncertain'=>$uncertain,'message'=>$message],422);
+                                }
                                 mysqli_rollback($server);
-                                // error_log('newCashinSave: '.$e->getMessage());
                                 $_SESSION['error'] = $e->getMessage();
                             }
                             break;
@@ -2369,6 +2670,7 @@
                                     throw new RuntimeException('Creditor payment requires a creditor.');
                                 }
                                 mysqli_begin_transaction($server);
+                                if ($type === 'purchase') khRequireSaleItemKind($book_id, $item_id, 'raw_material');
                                 khFhAssertOpenPeriod($book_id,$date);
                                 khPartyActiveCheck('customers',$book_id,$customer_id,$type==='payment');
                                 khPartyActiveCheck('creditors',$book_id,$creditor_id,$type==='creditorPayment');
@@ -3106,16 +3408,7 @@
                                         throw new Exception("Invalid quantity, rate or item");
                                     }
 
-                                    // Confirm the item belongs to this business.
-                                    $check = prepared_statements(
-                                        "SELECT id FROM cashbook_items WHERE id=? AND book_id=?",
-                                        'ii',
-                                        [$item_id,$book_id]
-                                    );
-
-                                    if(!$check || !$check->num_rows){
-                                        throw new Exception("Invalid business item");
-                                    }
+                                    khRequireSaleItemKind($book_id, $item_id, 'product');
 
                                     $amount = round($qty*$rate,2);
 
@@ -3444,6 +3737,7 @@
                                 }
                                 mysqli_begin_transaction($server);
                                 $transactionStarted = true;
+                                if ($purchaseId === 0) khRequireSaleItemKind($bookId, $itemId, 'raw_material');
                                 khFhAssertOpenPeriod($bookId,$rawDate);
                                 if ($type==='credit_purchase') khPartyActiveCheck('creditors',$bookId,$creditorId);
                                 if ($purchaseId > 0) {

@@ -82,7 +82,8 @@
             'user_id'=>'int(11) null',
             'primary_color' => 'VARCHAR(20) NULL',
             'secondary_color' => 'VARCHAR(20) NULL',
-            'archived_at' => 'DATETIME NULL DEFAULT NULL'
+            'archived_at' => 'DATETIME NULL DEFAULT NULL',
+            'inventory_uses_production' => 'TINYINT(1) NULL DEFAULT NULL'
         ];
         create_table($table,$columns);
     }
@@ -130,7 +131,7 @@
             'details'=>'varchar(255) null',
             'transaction_id'=>'int(11) null',
             'user_id'=>'int(11) null',
-            'quantity'=>'int(11) null',
+            'quantity'=>'DECIMAL(12,2) NULL',
             'rate'=>'int(11) null',
             'type'=>'varchar(255) null'
         ];
@@ -196,7 +197,7 @@
             'paymode_id'=>'int(11) null',
             'customer_id'=>'int(11) null',
             'creditor_id'=>'int(11) null',
-            'quantity'=>'int(11) null',
+            'quantity'=>'DECIMAL(12,2) NULL',
             'rate'=>'int(11) null',
             'credit_amount'=>'float null',
             'debit_amount'=>'float null',
@@ -221,7 +222,11 @@
             'Details'     => 'varchar(255) null',
             'units'       => 'varchar(255) null',
             'user_id'     => 'int(11) null',
-            'archived_at' => 'DATETIME NULL DEFAULT NULL'
+            'archived_at' => 'DATETIME NULL DEFAULT NULL',
+            'sale_price' => 'DECIMAL(10,2) NULL DEFAULT NULL',
+            'item_kind' => 'VARCHAR(16) NULL DEFAULT NULL',
+            'item_code' => 'VARCHAR(80) NULL DEFAULT NULL',
+            'barcode' => 'VARCHAR(80) NULL DEFAULT NULL'
         ];
 
         // Create table or add missing columns.
@@ -320,6 +325,13 @@
 
     function cashbook_sms_commerce()
     {
+        create_table('cashbook_sms_subscriptions', [
+            'consent_key' => 'CHAR(64) NOT NULL UNIQUE',
+            'business_id' => 'INT(11) NOT NULL',
+            'phone' => 'VARCHAR(20) NOT NULL',
+            'subscribed' => 'TINYINT(1) NOT NULL DEFAULT 0'
+        ]);
+
         create_table('cashbook_sms_wallets', [
             'balance' => 'BIGINT UNSIGNED NOT NULL DEFAULT 0'
         ], 'INT(11) NOT NULL PRIMARY KEY');
@@ -510,7 +522,7 @@
             'credit_amount' => 'decimal(10,2) DEFAULT 0',   // reduces what customer owes
             'transaction_id'  => 'int(11) NULL',
             'paymode_id'   => 'int(11) NULL',
-            'quantity'   => 'int(11) NULL',
+            'quantity'   => 'DECIMAL(12,2) NULL',
             'details'   => 'text NULL',
             'balance'       => 'decimal(10,2) DEFAULT 0',
             'user_id'       => 'int(11) NULL',
@@ -1058,6 +1070,7 @@ function cashbook_invoice_shares()
             'type_key' => 'VARCHAR(60) NOT NULL',
             'name' => 'VARCHAR(120) NOT NULL',
             'description' => 'VARCHAR(255) NULL',
+            'uses_production' => 'TINYINT(1) NULL DEFAULT NULL',
             'active' => 'TINYINT(1) NOT NULL DEFAULT 1'
         ]);
         cashbookFeatureEnsureIndex('cashbook_business_types', 'uq_business_type_key',
@@ -1138,7 +1151,8 @@ function cashbook_invoice_shares()
         $types = [
             ['general', 'General Business'], ['retail', 'Retail Shop'],
             ['distribution', 'Wholesale & Distribution'], ['restaurant', 'Restaurant'],
-            ['services', 'Professional Services'], ['hardware', 'Hardware Store']
+            ['services', 'Professional Services'], ['hardware', 'Hardware Store'],
+            ['production', 'Production / Manufacturing']
         ];
         $stmt = $server->prepare('INSERT IGNORE INTO cashbook_business_types (type_key, name) VALUES (?, ?)');
         foreach ($types as $row) {
@@ -1292,6 +1306,34 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
     }
 }
 
+    function khMigrateSaleQuantities(): void
+    {
+        global $server;
+        $tables = [
+            'cashbook_transactions' => 'NULL',
+            'cashbook_cashins' => 'NULL',
+            'cashbook_customer_ledger' => 'NULL',
+            'cashbook_sale_batch_lines' => 'NOT NULL',
+        ];
+        foreach ($tables as $table => $nullability) {
+            $result = $server->query("SHOW COLUMNS FROM `$table` WHERE Field='quantity'");
+            $column = $result ? $result->fetch_assoc() : null;
+            if (!$column) {
+                throw new RuntimeException("Could not inspect $table.quantity.");
+            }
+            $type = strtolower($column['Type']);
+            if (preg_match('/^decimal\(\d+,(\d+)\)/', $type, $match) && (int) $match[1] >= 2) {
+                continue;
+            }
+            if (!preg_match('/^(?:tinyint|smallint|mediumint|int|bigint)\b/', $type)) {
+                throw new RuntimeException("Review the existing quantity type for $table before migrating.");
+            }
+            if (!$server->query("ALTER TABLE `$table` MODIFY COLUMN quantity DECIMAL(12,2) $nullability")) {
+                throw new RuntimeException("Could not migrate $table.quantity.");
+            }
+        }
+    }
+
     // Explicit CLI maintenance only: php db_tables.php --migrate
     // No .env file or operating-system environment variable is required.
     if (PHP_SAPI === 'cli' && realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === realpath(__FILE__)
@@ -1329,6 +1371,34 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
         cashbook_categories();
         transactions();
         cashbook_items();
+        create_table('cashbook_item_price_history', [
+            'book_id' => 'INT(11) NOT NULL',
+            'item_id' => 'INT(11) NOT NULL',
+            'changed_by' => 'INT(11) NOT NULL',
+            'old_price' => 'DECIMAL(10,2) NULL DEFAULT NULL',
+            'new_price' => 'DECIMAL(10,2) NULL DEFAULT NULL'
+        ]);
+        cashbookRbacEnsureIndex('cashbook_item_price_history', 'ix_price_book_date',
+            'INDEX `ix_price_book_date` (`book_id`, `created_at`, `item_id`)');
+        cashbookRbacEnsureIndex('cashbook_item_price_history', 'ix_price_book_item',
+            'INDEX `ix_price_book_item` (`book_id`, `item_id`, `id`)');
+        create_table('cashbook_sale_batches', [
+            'request_key' => 'CHAR(64) NOT NULL UNIQUE',
+            'payload_hash' => 'CHAR(64) NOT NULL',
+            'sale_type' => 'VARCHAR(16) NULL DEFAULT NULL',
+            'sale_date' => 'DATE NULL DEFAULT NULL',
+            'book_id' => 'INT(11) NOT NULL',
+            'user_id' => 'INT(11) NOT NULL'
+        ]);
+        create_table('cashbook_sale_batch_lines', [
+            'batch_id' => 'INT(11) NOT NULL',
+            'transaction_id' => 'INT(11) NOT NULL UNIQUE',
+            'item_id' => 'INT(11) NOT NULL',
+            'item_name' => 'VARCHAR(255) NOT NULL',
+            'quantity' => 'DECIMAL(12,2) NOT NULL',
+            'rate' => 'DECIMAL(18,6) NOT NULL',
+            'amount' => 'DECIMAL(12,2) NOT NULL'
+        ]);
         cashbook_paymodes();
         cashbook_customers();
         cashbook_sms_providers();
@@ -1342,6 +1412,7 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
         cashbook_inventory_cost_ledger();
         cashbook_transaction_edits();
         cashbook_customer_ledger();
+        khMigrateSaleQuantities();
         cashbook_invoices();
         cashbook_invoice_items();
         cashbook_invoice_returns();

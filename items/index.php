@@ -762,6 +762,11 @@ if (isset($_GET['item_statement']) && $_GET['item_statement'] === '1') {
                                                     <strong>
                                                         <?=htmlspecialchars($r['name'] ?? '');?>
                                                     </strong>
+                                                    <small class="d-block text-muted"><?=match ($r['item_kind'] ?? null) {
+                                                        'raw_material' => 'Raw material',
+                                                        'product' => 'Product',
+                                                        default => 'Unclassified',
+                                                    };?></small>
 
                                                 </td>
 
@@ -927,44 +932,37 @@ if (isset($_GET['item_statement']) && $_GET['item_statement'] === '1') {
                     }
                 }
 
-                // Call the function for your form
-                $(document).on('click','.saveItem',function(){
-                    submitSingleForm("newItemForm", "../books/save/index.php");
-                });
-
-                function submitSingleForm(formId, backendUrl) 
-                {
-                    const form = document.getElementById(formId);
-                    xdialog.startSpin();
-                    if (!form) {
-                        console.error("Form not found:", formId);
-                        return;
+                $(document).on('submit', '#newItemForm', async function (event) {
+                    event.preventDefault();
+                    const form = this;
+                    const button = form.querySelector('button[type="submit"]');
+                    if (button.disabled) return;
+                    const payload = new FormData(form);
+                    button.disabled = true;
+                    let status = form.querySelector('.kh-item-form-status');
+                    if (!status) {
+                        status = document.createElement('p');
+                        status.className = 'kh-item-form-status text-danger mx-3';
+                        status.setAttribute('role', 'status');
+                        form.append(status);
                     }
-
-                    // Attach submit listener once
-                    form.addEventListener("submit", function(e) {
-                        e.preventDefault(); // prevent default page reload
-                        const formData = new FormData(form);
-                        fetch(backendUrl, {
-                            method: "POST",
-                            body: formData
-                        })
-                        .then(res => res.text()) // or .json() if backend returns JSON
-                        .then(response => {
-                            // Optionally show response below form
-                            let responseDiv = document.getElementById("response_" + formId);
-                            if (!responseDiv) {
-                                responseDiv = document.createElement("div");
-                                responseDiv.id = "response_" + formId;
-                                form.appendChild(responseDiv);
-                            }
-                            window.location.reload();
-                        })
-                        .catch(err => {
-                            console.error("AJAX error:", err);
+                    status.textContent = '';
+                    try {
+                        const response = await fetch('../books/save/index.php', {
+                            method: 'POST', body: payload, headers: {Accept:'application/json'}
                         });
-                    });
-                }
+                        const result = await response.json();
+                        if (!response.ok || !result.success) {
+                            status.textContent = result.message || 'Item could not be saved.';
+                            return;
+                        }
+                        window.location.reload();
+                    } catch (_) {
+                        status.textContent = 'Could not confirm the save. Check the item list before trying again.';
+                    } finally {
+                        button.disabled = false;
+                    }
+                });
 
                 /* =========================================================
                    ITEM STATEMENT MODAL AND SAFE ITEM DELETION
