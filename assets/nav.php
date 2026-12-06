@@ -409,7 +409,20 @@ if (!function_exists('khNavFeatureEnabled')) {
 
                 <!-- REPORT -->
 
-                <?php if (khCan('reports.view',(int)$book->id)): ?>
+                <?php if (khCan('financial_health.view',(int)$book->id)): ?>
+ <?php $fhNavGroups=['overview'=>['Financial Overview',['overview']],'transactions'=>['Transactions & Reconciliation',['transactions','reconciliation']],'inventory_valuation'=>['Inventory & Costing',['inventory_valuation']],'assets'=>['Assets & Financing',['assets','loans','equity','capital_links']],'posted_statements'=>['Financial Statements',['posted_statements','balance_sheet']],'opening'=>['Financial Controls',['opening','integrity_audit','commencement']]];
+ $fhNavActive=strpos($_SERVER['SCRIPT_NAME']??'', '/financial_health/')!==false;
+ $fhNavTab=is_string($_GET['tab']??null)?$_GET['tab']:'overview';
+ ?>
+ <li class="sidebar-item"><details <?=$fhNavActive?'open':''?>><summary class="sidebar-link" style="cursor:pointer;list-style:none"><i class="fa fa-chart-line"></i><span>Financial Health</span><i class="fa fa-chevron-down ml-auto" aria-hidden="true"></i></summary>
+ <ul style="list-style:none;padding-left:12px;margin:0">
+ <?php foreach($fhNavGroups as $fhKey=>$fhGroup): if($fhKey!=='overview' && !khCan('financial_health.manage',(int)$book->id)) continue;
+ $fhNavQuery=['bsid'=>$bsid,'tab'=>$fhKey];
+ if($fhNavActive) foreach(['from','to','mode'] as $fhFilter) if(isset($_GET[$fhFilter]) && is_string($_GET[$fhFilter])) $fhNavQuery[$fhFilter]=$_GET[$fhFilter]; if($fhKey==='overview') $fhNavQuery['mode']='operational'; ?>
+ <li><a class="sidebar-link <?=$fhNavActive && in_array($fhNavTab,$fhGroup[1],true)?'active':''?>" style="font-size:12px;white-space:normal" href="../financial_health/?<?=htmlspecialchars(http_build_query($fhNavQuery),ENT_QUOTES,'UTF-8')?>" <?=$fhNavActive && in_array($fhNavTab,$fhGroup[1],true)?'aria-current="page"':''?>><?=htmlspecialchars($fhGroup[0],ENT_QUOTES,'UTF-8')?></a></li>
+ <?php endforeach; ?></ul></details></li>
+ <?php endif; ?>
+ <?php if (khCan('reports.view',(int)$book->id)): ?>
                     <li class="sidebar-item">
 
                     <a
@@ -889,7 +902,20 @@ if (!function_exists('khNavFeatureEnabled')) {
 
                 <!-- REPORT -->
 
-                <?php if (khCan('reports.view',(int)$book->id)): ?>
+                <?php if (khCan('financial_health.view',(int)$book->id)): ?>
+ <?php $fhNavGroups=['overview'=>['Financial Overview',['overview']],'transactions'=>['Transactions & Reconciliation',['transactions','reconciliation']],'inventory_valuation'=>['Inventory & Costing',['inventory_valuation']],'assets'=>['Assets & Financing',['assets','loans','equity','capital_links']],'posted_statements'=>['Financial Statements',['posted_statements','balance_sheet']],'opening'=>['Financial Controls',['opening','integrity_audit','commencement']]];
+ $fhNavActive=strpos($_SERVER['SCRIPT_NAME']??'', '/financial_health/')!==false;
+ $fhNavTab=is_string($_GET['tab']??null)?$_GET['tab']:'overview';
+ ?>
+ <li class="sidebar-item"><details <?=$fhNavActive?'open':''?>><summary class="sidebar-link" style="cursor:pointer;list-style:none"><i class="fa fa-chart-line"></i><span>Financial Health</span><i class="fa fa-chevron-down ml-auto" aria-hidden="true"></i></summary>
+ <ul style="list-style:none;padding-left:12px;margin:0">
+ <?php foreach($fhNavGroups as $fhKey=>$fhGroup): if($fhKey!=='overview' && !khCan('financial_health.manage',(int)$book->id)) continue;
+ $fhNavQuery=['bsid'=>$bsid,'tab'=>$fhKey];
+ if($fhNavActive) foreach(['from','to','mode'] as $fhFilter) if(isset($_GET[$fhFilter]) && is_string($_GET[$fhFilter])) $fhNavQuery[$fhFilter]=$_GET[$fhFilter]; if($fhKey==='overview') $fhNavQuery['mode']='operational'; ?>
+ <li><a class="sidebar-link <?=$fhNavActive && in_array($fhNavTab,$fhGroup[1],true)?'active':''?>" style="font-size:12px;white-space:normal" href="../../financial_health/?<?=htmlspecialchars(http_build_query($fhNavQuery),ENT_QUOTES,'UTF-8')?>" <?=$fhNavActive && in_array($fhNavTab,$fhGroup[1],true)?'aria-current="page"':''?>><?=htmlspecialchars($fhGroup[0],ENT_QUOTES,'UTF-8')?></a></li>
+ <?php endforeach; ?></ul></details></li>
+ <?php endif; ?>
+ <?php if (khCan('reports.view',(int)$book->id)): ?>
                     <li class="sidebar-item">
 
                     <a

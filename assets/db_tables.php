@@ -464,6 +464,38 @@
         ]);
     }
 
+    function cashbook_stock_batches(): void
+    {
+        global $server;
+
+        // Match the batch module's schema for both new and existing installations.
+        if (!$server->query(<<<'SQL'
+CREATE TABLE IF NOT EXISTS cashbook_stock_batches (
+    id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    book_id INT NOT NULL,
+    reference VARCHAR(40) NOT NULL,
+    direction ENUM('stock_in', 'stock_out') NOT NULL,
+    handled_by INT NOT NULL,
+    handler_name VARCHAR(255) NOT NULL,
+    recipient VARCHAR(150) DEFAULT NULL,
+    notes VARCHAR(500) DEFAULT NULL,
+    payload_hash CHAR(64) NOT NULL,
+    pending_items INT NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    UNIQUE KEY uq_stock_batch_reference (book_id, reference),
+    KEY ix_stock_batch_report (book_id, direction, created_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+SQL
+        )) {
+            throw new RuntimeException('Could not create the stock batch table.');
+        }
+
+        cashbookFeatureEnsureIndex('cashbook_stock_batches', 'uq_stock_batch_reference',
+            'UNIQUE KEY `uq_stock_batch_reference` (`book_id`, `reference`)');
+        cashbookFeatureEnsureIndex('cashbook_stock_batches', 'ix_stock_batch_report',
+            'INDEX `ix_stock_batch_report` (`book_id`, `direction`, `created_at`, `id`)');
+    }
+
     function cashbook_stocks()
     {
         $table ='cashbook_stocks';
@@ -1384,6 +1416,15 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
         createCustomerTransfersTable();
         createCashbookStocktakeTables();
         khFinancialHealthInstallTables();
+        create_Table('cashbook_financial_commencement', [
+            'book_id' => 'INT NOT NULL UNIQUE',
+            'starts_on' => 'DATE NOT NULL',
+            'inventory_json' => 'LONGTEXT NOT NULL',
+            'user_id' => 'INT NOT NULL',
+            'status' => "VARCHAR(20) NOT NULL DEFAULT 'draft'",
+            'verified_by' => 'INT NULL', 'verified_at' => 'DATETIME NULL',
+            'approved_by' => 'INT NULL', 'approved_at' => 'DATETIME NULL'
+        ]);
         cashbook_creditor_ledger();
         // Explicit, repeatable migration; preserve existing classification strings.
         $creditorType = $server->query("SHOW COLUMNS FROM cashbook_creditor_ledger LIKE 'type'");
@@ -1461,6 +1502,7 @@ function khFinancialHealthEnsureSourceLinkIndex(): void {
         createCashbookRbacTables();
         cashbook_stocks();
         cashbook_inventory_cost_ledger();
+        cashbook_stock_batches();
         cashbook_transaction_edits();
         cashbook_customer_ledger();
         khMigrateSaleQuantities();
